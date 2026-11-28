@@ -1,0 +1,222 @@
+"""워커의 세트 처리(#52). DB가 필요하다: 로컬에 없으면 건너뛰고 CI에서는 실패시킨다.
+
+가짜 LLM은 시도를 기록한 뒤 형식 오류를 내서, 파이프라인이 규칙 기반 선택으로 넘어가게 한다.
+"""
+
+import asyncio
+import io
+import os
+import uuid
+from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import pypdfium2 as pdfium
+import pytest
+from sqlalchemy import func, select
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from cloze.config import load_settings
+from cloze.core.errors import LLMInvalidResponse, LLMTransientError
+from cloze.infra.db import make_engine, make_sessionmaker
+from cloze.infra.db.blank_sets import BlankSetRow
+from cloze.infra.db.documents import DocumentRow
+from cloze.infra.db.llm_calls import LLMCallRow
+from cloze.infra.db.pages import BlankSetPageRow, PageRow
+from cloze.infra.db.users import UserRow
+from cloze.infra.gemini import LLMAttempt
+from cloze.infra.storage import LocalStorage, source_key
+from cloze.worker.run import run_set
+
+type Sessions = async_sessionmaker[AsyncSession]
+PDF = (Path(__file__).parent / "fixtures" / "sample.pdf").read_bytes()  # 3쪽
+
+
+class FakeLLM:
+    """n번째 호출(1부터)에서 일시적 오류를 낸다. 나머지는 형식 오류."""
+
+    def __init__(self, transient_at: int | None = None) -> None:
+        self.calls = 0
+        self.transient_at = transient_at
+
+    async def __call__(self, prompt: str, schema: dict[str, Any], /, **kwargs: Any) -> Any:
+        self.calls += 1
+        transient = self.calls == self.transient_at
+        record = LLMAttempt(self.calls, "transient" if transient else "invalid", 1.0, 1, 1, "m")
+        kwargs["on_attempt"](record)
+        if transient:
+            raise LLMTransientError("down")
+        raise LLMInvalidResponse("bad")
+
+
+def _run(test: Callable[[Sessions], Awaitable[None]]) -> None:
+    async def main() -> None:
+        engine = make_engine(load_settings())
+        try:
+            await test(make_sessionmaker(engine))
+        finally:
+            await engine.dispose()
+
+    try:
+        asyncio.run(main(), loop_factory=asyncio.SelectorEventLoop)
+    except OperationalError:
+        if os.environ.get("CI"):
+            raise
+        pytest.skip("로컬 DB가 없다: docker compose up -d postgres")
+
+
+async def _new_set(
+    sessions: Sessions, storage: LocalStorage, pdf: bytes = PDF, **values: Any
+) -> uuid.UUID:
+    async with sessions() as session:
+        user = UserRow(login_id=f"test-{uuid.uuid4().hex[:8]}", password_hash="x", display_name="t")
+        session.add(user)
+        await session.flush()
+        doc_id = uuid.uuid4()
+        storage.put(source_key(doc_id), pdf)
+        session.add(
+            DocumentRow(
+                id=doc_id,
+                owner_id=user.id,
+                sha256=uuid.uuid4().hex,
+                filename="t.pdf",
+                page_count=3,
+                size_bytes=len(pdf),
+                source_key=source_key(doc_id),
+            )
+        )
+        await session.flush()
+        blank_set = BlankSetRow(
+            document_id=doc_id,
+            requested_by=user.id,
+            idempotency_key="k",
+            request_hash="h",
+            preset_requested=values.pop("preset", "concept"),
+            seed=1,
+            progress_total=3,
+            **values,
+        )
+        session.add(blank_set)
+        await session.commit()
+        return blank_set.id
+
+
+async def _state(sessions: Sessions, set_id: uuid.UUID) -> tuple[BlankSetRow, int, list[Any]]:
+    async with sessions() as session:
+        blank_set = await session.get(BlankSetRow, set_id)
+        assert blank_set is not None
+        pages = await session.scalar(select(func.count()).where(BlankSetPageRow.set_id == set_id))
+        calls = (
+            await session.execute(
+                select(LLMCallRow.kind, LLMCallRow.page_no).where(LLMCallRow.set_id == set_id)
+            )
+        ).all()
+        return blank_set, pages or 0, list(calls)
+
+
+def test_set_runs_to_done(tmp_path: Path) -> None:
+    async def test(sessions: Sessions) -> None:
+        storage = LocalStorage(tmp_path)
+        set_id = await _new_set(sessions, storage)
+        await run_set(set_id, sessions, storage, FakeLLM())
+        blank_set, pages, calls = await _state(sessions, set_id)
+        assert (blank_set.status, pages, blank_set.progress_done) == ("done", 3, 3)
+        assert blank_set.run_count == 1 and blank_set.finished_at is not None
+        assert len(calls) == 6  # 쪽마다 선택 시도 2번(형식 오류 → 1회 재시도)
+        async with sessions() as session:
+            assert (
+                await session.scalar(
+                    select(func.count()).where(PageRow.document_id == blank_set.document_id)
+                )
+                == 3
+            )
+        assert any(tmp_path.rglob("*.webp"))
+
+    _run(test)
+
+
+def test_rerun_after_transient_error_skips_finished_pages(tmp_path: Path) -> None:
+    async def test(sessions: Sessions) -> None:
+        storage = LocalStorage(tmp_path)
+        set_id = await _new_set(sessions, storage)
+        with pytest.raises(LLMTransientError):  # 2쪽 첫 호출에서 끊김 → 미들웨어가 다시 실행
+            await run_set(set_id, sessions, storage, FakeLLM(transient_at=3))
+        blank_set, pages, _ = await _state(sessions, set_id)
+        assert (blank_set.status, pages) == ("running", 1)
+
+        await run_set(set_id, sessions, storage, FakeLLM())
+        blank_set, pages, calls = await _state(sessions, set_id)
+        assert (blank_set.status, pages, blank_set.run_count) == ("done", 3, 2)
+        # 1쪽은 첫 실행의 2번뿐이다. 재실행에서 Gemini를 다시 부르지 않았다.
+        assert [page for _, page in calls].count(1) == 2
+
+    _run(test)
+
+
+def test_auto_analysis_is_saved_and_not_repeated(tmp_path: Path) -> None:
+    async def test(sessions: Sessions) -> None:
+        storage = LocalStorage(tmp_path)
+        set_id = await _new_set(sessions, storage, preset="auto")
+        with pytest.raises(LLMTransientError):  # 분석 1번 + 1쪽 2번 뒤 2쪽에서 끊김
+            await run_set(set_id, sessions, storage, FakeLLM(transient_at=4))
+        await run_set(set_id, sessions, storage, FakeLLM())
+        blank_set, _, calls = await _state(sessions, set_id)
+        assert blank_set.status == "done" and blank_set.preset_applied == "concept"
+        assert blank_set.analysis is not None
+        assert [kind for kind, _ in calls].count("analyze") == 1
+
+    _run(test)
+
+
+def test_run_limit_ends_set(tmp_path: Path) -> None:
+    async def test(sessions: Sessions) -> None:
+        storage = LocalStorage(tmp_path)
+        exhausted = await _new_set(sessions, storage, run_count=4)
+        await run_set(exhausted, sessions, storage, FakeLLM())
+        blank_set, pages, _ = await _state(sessions, exhausted)
+        assert (blank_set.status, blank_set.error_code, pages) == (
+            "failed",
+            "processing_failed",
+            0,
+        )
+
+        last_try = await _new_set(sessions, storage, run_count=3)
+        await run_set(last_try, sessions, storage, FakeLLM(transient_at=3))  # 던지지 않는다
+        blank_set, pages, _ = await _state(sessions, last_try)
+        assert (blank_set.status, blank_set.error_code, pages) == ("partial", None, 1)
+
+    _run(test)
+
+
+def test_finished_deleted_and_unreadable_sets(tmp_path: Path) -> None:
+    async def test(sessions: Sessions) -> None:
+        storage = LocalStorage(tmp_path)
+        done = await _new_set(sessions, storage, status="done")
+        await run_set(done, sessions, storage, FakeLLM())
+        blank_set, _, _ = await _state(sessions, done)
+        assert (blank_set.status, blank_set.run_count) == ("done", 0)  # 손대지 않음
+
+        deleted = await _new_set(sessions, storage)
+        async with sessions() as session:
+            row = await session.get(BlankSetRow, deleted)
+            assert row is not None
+            document = await session.get(DocumentRow, row.document_id)
+            assert document is not None
+            document.deleted_at = datetime.now(UTC)
+            await session.commit()
+        await run_set(deleted, sessions, storage, FakeLLM())
+        blank_set, pages, _ = await _state(sessions, deleted)
+        assert (blank_set.status, blank_set.error_code, pages) == ("failed", "document_deleted", 0)
+
+        blank = pdfium.PdfDocument.new()
+        blank.new_page(100, 100)
+        buffer = io.BytesIO()
+        blank.save(buffer)
+        unreadable = await _new_set(sessions, storage, pdf=buffer.getvalue())
+        await run_set(unreadable, sessions, storage, FakeLLM())
+        blank_set, _, _ = await _state(sessions, unreadable)
+        assert (blank_set.status, blank_set.error_code) == ("failed", "unreadable_pdf")
+
+    _run(test)

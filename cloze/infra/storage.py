@@ -20,6 +20,12 @@ def redacted_key(document_id: uuid.UUID, set_id: uuid.UUID, page_no: int) -> str
     return f"documents/{document_id}/blank_sets/{set_id}/{page_no}.webp"
 
 
+def page_keys(document_id: uuid.UUID, page_no: int, extract_version: int) -> tuple[str, str]:
+    """원본 쪽 이미지와 토큰 JSON. 같은 추출 버전이면 세트끼리 같이 쓴다(pages 행)."""
+    base = f"documents/{document_id}/pages/v{extract_version}/{page_no}"
+    return f"{base}.webp", f"{base}.json"
+
+
 class LocalStorage:
     def __init__(self, root: Path) -> None:
         self.root = root.resolve()
