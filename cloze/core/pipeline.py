@@ -6,7 +6,7 @@ from typing import Literal
 
 from PIL.Image import Image
 
-from cloze.core.analyze import PRESETS, AskLLM
+from cloze.core.analyze import PRESETS, AskLLM, CountTokens
 from cloze.core.analyze import analyze_document as analyze_tokens
 from cloze.core.errors import LLMInvalidResponse, LLMPermanentError
 from cloze.core.extract import extract_tokens
@@ -75,8 +75,13 @@ class PageResult:
     gate: GateResult | None
 
 
-async def analyze_document(pages: Sequence[PreparedPage], ask_llm: AskLLM) -> dict[str, str]:
-    return await analyze_tokens([page.tokens.tokens for page in pages], ask_llm)
+async def analyze_document(
+    pages: Sequence[PreparedPage], ask_llm: AskLLM, *, count_tokens: CountTokens | None = None
+) -> dict[str, str]:
+    """Forward the caller's token counter while analyzing already extracted pages."""
+    return await analyze_tokens(
+        [page.tokens.tokens for page in pages], ask_llm, count_tokens=count_tokens
+    )
 
 
 def _resolved_policy(policy: Policy, analysis: Mapping[str, str] | None) -> Policy:
