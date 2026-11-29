@@ -58,7 +58,7 @@
 
 개수는 `blanks`에 기록된 가림 위치 기준이며, 함께 가린 반복 위치도 포함한다.
 
-선택기나 품질 게이트가 바뀌면 같은 입력과 설정으로 다시 측정한다. 위 강의 PDF는 공유하지 않으므로, 저장소의 합성 자료로 페이지 JSON과 가림 이미지를 재현할 수 있다.
+선택기나 품질 게이트가 바뀌면 같은 입력과 설정으로 다시 측정한다. 위 강의 PDF는 레포에 올리지 않으므로, 저장소의 합성 자료로 페이지 JSON과 가림 이미지를 재현할 수 있다.
 
 ```text
 uv run --locked python -m cloze.cli pipeline tests/fixtures/sample.pdf --rule-only --dump-stages --density 5 --seed 0 --out out/pipeline-review
