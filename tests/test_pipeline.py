@@ -6,7 +6,12 @@ import pytest
 from PIL import Image
 
 from cloze.core import pipeline
-from cloze.core.errors import LLMInvalidResponse, LLMPermanentError, LLMTransientError
+from cloze.core.errors import (
+    LLMInvalidResponse,
+    LLMPermanentError,
+    LLMQuotaExhausted,
+    LLMTransientError,
+)
 from cloze.core.models import PageInfo, PageTokens, Policy, Token
 
 
@@ -56,6 +61,22 @@ def test_prepare_rejects_exactly_eighty_percent_low_text(monkeypatch: pytest.Mon
 def test_prepare_reads_short_korean_fixture() -> None:
     pdf = (Path(__file__).parent / "fixtures" / "korean.pdf").read_bytes()
     assert sum(page.has_text for page in pipeline.prepare(pdf)) >= 4
+
+
+@pytest.mark.parametrize(
+    ("name", "expected_word"), [("sample.pdf", "Gradient"), ("korean.pdf", "인공지능은")]
+)
+def test_analyze_prepared_pdf_without_live_api(name: str, expected_word: str) -> None:
+    pdf = (Path(__file__).parent / "fixtures" / name).read_bytes()
+    pages = pipeline.prepare(pdf)
+    response = {"doc_type": "강의 슬라이드", "preset": "concept", "reason": "테스트 응답"}
+    ask = AsyncMock(return_value=response)
+
+    assert asyncio.run(pipeline.analyze_document(pages, ask)) == response | {"source": "llm"}
+    ask.assert_awaited_once()
+    call = ask.await_args
+    assert call is not None
+    assert expected_word in call.args[0]
 
 
 def test_prepare_rejects_document_with_only_repeated_footer(
@@ -129,8 +150,11 @@ def test_build_selection_paths(outcomes: list[object], expected: str, attempts: 
         assert "재시도" in ask.await_args_list[1].args[0]
 
 
-def test_build_after_permanent_error_skips_completed_and_keeps_low_text_pages() -> None:
-    ask = AsyncMock(side_effect=LLMPermanentError("unavailable"))
+@pytest.mark.parametrize("failure", [LLMPermanentError, LLMQuotaExhausted])
+def test_build_after_permanent_error_skips_completed_and_keeps_low_text_pages(
+    failure: type[LLMPermanentError],
+) -> None:
+    ask = AsyncMock(side_effect=failure("unavailable"))
     factory = Mock(return_value=ask)
 
     async def run() -> list[pipeline.PageResult]:
