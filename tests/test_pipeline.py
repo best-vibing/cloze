@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
@@ -184,6 +185,46 @@ def test_build_after_permanent_error_skips_completed_and_keeps_low_text_pages(
         (4, "rule", 0),
         (5, "none", 0),
     ]
+
+
+@pytest.mark.parametrize(
+    ("failure", "level", "kind"),
+    [
+        (LLMQuotaExhausted, logging.WARNING, "하루 한도"),
+        (LLMPermanentError, logging.ERROR, "LLMPermanentError"),
+    ],
+)
+def test_build_logs_permanent_error_once_without_error_text(
+    caplog: pytest.LogCaptureFixture, failure: type[LLMPermanentError], level: int, kind: str
+) -> None:
+    ask = AsyncMock(side_effect=failure("response body with secret"))
+
+    async def run() -> list[pipeline.PageResult]:
+        return [
+            result
+            async for result in pipeline.build(
+                [
+                    prepared_page(1, ("short", "line"), has_text=False),
+                    prepared_page(2, ("molecular", "theory")),
+                    prepared_page(3, ("velocity", "momentum")),
+                ],
+                Policy(seed=2, density=50),
+                Mock(return_value=ask),
+                skip_pages=set(),
+                analysis=None,
+                avoid_ids={},
+            )
+        ]
+
+    with caplog.at_level(logging.INFO, logger="cloze.core.pipeline"):
+        asyncio.run(run())
+
+    ask.assert_awaited_once()
+    (record,) = [r for r in caplog.records if r.name == "cloze.core.pipeline"]
+    assert record.levelno == level
+    assert kind in record.getMessage()
+    assert "2쪽부터" in record.getMessage()
+    assert "secret" not in caplog.text
 
 
 def test_build_propagates_transient_error_for_worker_retry() -> None:
