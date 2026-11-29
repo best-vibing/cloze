@@ -209,3 +209,31 @@ def test_build_retries_a_selection_with_an_exposed_answer() -> None:
     retry_prompt = ask.await_args_list[1].args[0]
     assert "answer_exposed" in retry_prompt
     assert "token_ids" in retry_prompt
+
+
+def test_build_retry_asks_gemini_with_the_next_seed() -> None:
+    # 가짜 ask_llm이 seed를 기록한다. 두 번 다 거절되면 규칙 선택기로 넘어간다(#135).
+    seeds: list[int] = []
+
+    async def ask(
+        prompt: str, schema: dict[str, object], /, *, seed: int, temperature: float
+    ) -> dict[str, object]:
+        seeds.append(seed)
+        raise LLMInvalidResponse("bad schema")
+
+    async def run() -> list[pipeline.PageResult]:
+        return [
+            result
+            async for result in pipeline.build(
+                [prepared_page(1)],
+                Policy(preset="concept", seed=7, density=50),
+                Mock(return_value=ask),
+                skip_pages=set(),
+                analysis=None,
+                avoid_ids={},
+            )
+        ]
+
+    assert [result.source for result in asyncio.run(run())] == ["rule"]
+    assert [result.source for result in asyncio.run(run())] == ["rule"]
+    assert seeds == [7, 8, 7, 8]
