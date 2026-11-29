@@ -6,6 +6,7 @@ from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
 from typing import Literal
+from uuid import uuid4
 
 from cloze.config import load_settings
 from cloze.core.extract import EXTRACT_VERSION
@@ -25,6 +26,9 @@ async def _run(
     pdf: bytes, policy: Policy, out: Path, *, rule_only: bool, dump_stages: bool
 ) -> None:
     pages = prepare(pdf)
+    run: dict[str, str | int] | None = (
+        {"id": uuid4().hex, "page_count": len(pages)} if dump_stages else None
+    )
     client = None if rule_only else GeminiClient(load_settings())
     factory: Callable[[Literal["select"], int], AskSelectorLLM] | None = None
     if client is not None:
@@ -38,14 +42,16 @@ async def _run(
         async for result in build(
             pages, policy, factory, skip_pages=set(), analysis=None, avoid_ids={}
         ):
-            _write_result(result, out, policy, dump_stages=dump_stages)
+            _write_result(result, out, policy, run=run)
             print(f"{result.page_no:>4} | {result.source:>6} | {len(result.blanks):>3}")
     finally:
         if client is not None:
             await client.aclose()
 
 
-def _write_result(result: PageResult, out: Path, policy: Policy, *, dump_stages: bool) -> None:
+def _write_result(
+    result: PageResult, out: Path, policy: Policy, *, run: dict[str, str | int] | None
+) -> None:
     stem = f"page_{result.page_no:03d}"
     payload = {
         "schema_version": SCHEMA_VERSION,
@@ -58,10 +64,13 @@ def _write_result(result: PageResult, out: Path, policy: Policy, *, dump_stages:
             "quality": {"survival_ratio": result.survival_ratio},
         },
     }
+    if run is not None:
+        payload["run"] = run
     (out / f"{stem}.webp").write_bytes(result.image_webp)
     (out / f"{stem}.json").write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-    if dump_stages:
+    if run is not None:
         stages = {
+            "run": run,
             "policy": policy.model_dump(mode="json"),
             "extract": result.tokens.model_dump(mode="json"),
             "filter": result.candidates.model_dump(mode="json"),

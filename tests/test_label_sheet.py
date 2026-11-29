@@ -84,8 +84,6 @@ def test_from_pipeline_keeps_gemini_phrase_and_page_sources(
             str(tmp_path),
             "--out",
             str(out),
-            "--density",
-            "50",
         ]
     )
     rows, problems = read_sheet(out.read_text(encoding="utf-8-sig"), completed=False)
@@ -112,6 +110,36 @@ def test_from_pipeline_keeps_gemini_phrase_and_page_sources(
     stages.rename(stages.with_suffix(".backup"))
     with pytest.raises(SystemExit, match="--dump-stages"):
         main([*args, "--density", "50", "--force"])
+    assert out.read_bytes() == original
+
+
+def test_from_pipeline_rejects_pages_left_by_another_run(tmp_path: Path) -> None:
+    pages = tmp_path / "pages"
+    pages.mkdir()
+    policy = Policy(density=5, preset="concept", seed=SEED)
+    for name in ("korean.pdf", "sample.pdf"):
+        pipeline_cli.run_pipeline(
+            (FIXTURES / name).read_bytes(), policy, pages, rule_only=True, dump_stages=True
+        )
+
+    out = tmp_path / "labels.csv"
+    out.write_text("existing ratings", encoding="utf-8")
+    args = ["from-pipeline", "--document", "sample.pdf", str(pages), "--out", str(out), "--force"]
+    with pytest.raises(SystemExit, match="실행의 페이지가 섞여 있다"):
+        main(args)
+    assert out.read_text(encoding="utf-8") == "existing ratings"
+
+    (pages / "page_004.json").unlink()
+    (pages / "page_005.json").unlink()
+    main(args)
+    rows, problems = read_sheet(out.read_text(encoding="utf-8-sig"), completed=False)
+    assert not problems
+    assert {row["page"] for row in rows} == {"1", "2", "3"}
+
+    original = out.read_bytes()
+    (pages / "page_003.json").unlink()
+    with pytest.raises(SystemExit, match="페이지 수 또는 쪽 번호"):
+        main(args)
     assert out.read_bytes() == original
 
 
