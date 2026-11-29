@@ -1,11 +1,13 @@
 import asyncio
 import logging
 from pathlib import Path
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
+from google.genai import errors
 from PIL import Image
 
+from cloze.config import Settings
 from cloze.core import pipeline
 from cloze.core.errors import (
     LLMInvalidResponse,
@@ -14,6 +16,8 @@ from cloze.core.errors import (
     LLMTransientError,
 )
 from cloze.core.models import PageInfo, PageTokens, Policy, Token
+from cloze.infra import gemini
+from cloze.infra.gemini import GeminiClient
 
 
 def page_with_text(number: int, text: str) -> PageTokens:
@@ -225,6 +229,116 @@ def test_build_logs_permanent_error_once_without_error_text(
     assert kind in record.getMessage()
     assert "2쪽부터" in record.getMessage()
     assert "secret" not in caplog.text
+
+
+SELECTION = {"blanks": [{"token_ids": [0], "type": "term"}]}
+
+
+@pytest.mark.parametrize(
+    ("second_page", "reason"),
+    [
+        (LLMQuotaExhausted("quota"), "llm_quota"),
+        (LLMPermanentError("auth"), "llm_unavailable"),
+        (SELECTION, None),
+    ],
+)
+def test_build_reports_why_gemini_stopped(second_page: object, reason: str | None) -> None:
+    """그만 부른 쪽부터(글자 없는 쪽 포함) 이유가 실리고, 그 앞 쪽과 정상 세트는 None이다."""
+    ask = AsyncMock(side_effect=[SELECTION, second_page, SELECTION])
+
+    async def run() -> list[pipeline.PageResult]:
+        return [
+            result
+            async for result in pipeline.build(
+                [
+                    prepared_page(1),
+                    prepared_page(2, ("molecular", "theory")),
+                    prepared_page(3, ("short", "line"), has_text=False),
+                    prepared_page(4, ("velocity", "momentum")),
+                ],
+                Policy(seed=2, density=50),
+                Mock(return_value=ask),
+                skip_pages=set(),
+                analysis=None,
+                avoid_ids={},
+            )
+        ]
+
+    results = asyncio.run(run())
+    assert [(p.page_no, p.fallback_reason) for p in results] == [
+        (1, None),
+        (2, reason),
+        (3, reason),
+        (4, reason),
+    ]
+    expected_source = "gemini" if reason is None else "rule"
+    assert [p.source for p in results] == ["gemini", expected_source, "none", expected_source]
+
+
+def test_build_without_gemini_has_no_fallback_reason() -> None:
+    """Gemini 없이 돌린 실행(--rule-only)은 대신 간 것이 아니므로 이유가 없다."""
+
+    async def run() -> list[pipeline.PageResult]:
+        return [
+            result
+            async for result in pipeline.build(
+                [prepared_page(1)],
+                Policy(seed=2, density=50),
+                None,
+                skip_pages=set(),
+                analysis=None,
+                avoid_ids={},
+            )
+        ]
+
+    (result,) = asyncio.run(run())
+    assert result.source == "rule"
+    assert result.fallback_reason is None
+
+
+@pytest.mark.usefixtures("isolated_environment")
+def test_quota_hit_during_analysis_reaches_page_results(monkeypatch: pytest.MonkeyPatch) -> None:
+    """자동 분석이 하루 한도에 걸리면 플래그로 쪽 선택은 Gemini에 닿지 않고 llm_quota가 된다."""
+    monkeypatch.setattr(gemini, "_rate_limit_delay", AsyncMock())
+    details = [
+        {
+            "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+            "violations": [{"quotaId": "GenerateRequestsPerDayPerProjectPerModel"}],
+        }
+    ]
+    transport = MagicMock()
+    transport.generate = AsyncMock(
+        side_effect=[errors.APIError(429, {"error": {"code": 429, "details": details}})]
+    )
+    client = GeminiClient(Settings(), transport=transport)
+    pages = [
+        prepared_page(1, ("mitochondria", "respiration", "membrane", "cytoplasm", "ribosome")),
+        prepared_page(2, ("velocity", "momentum")),
+    ]
+
+    async def run() -> tuple[dict[str, str], list[pipeline.PageResult]]:
+        analysis = await pipeline.analyze_document(pages, client.ask_llm)
+        results = [
+            result
+            async for result in pipeline.build(
+                pages,
+                Policy(preset="auto", seed=2, density=50),
+                Mock(return_value=client.ask_llm),
+                skip_pages=set(),
+                analysis=analysis,
+                avoid_ids={},
+            )
+        ]
+        return analysis, results
+
+    analysis, results = asyncio.run(run())
+    assert analysis["source"] == "default"
+    assert "Quota" not in analysis["reason"]
+    assert transport.generate.await_count == 1
+    assert [(p.source, p.fallback_reason) for p in results] == [
+        ("rule", "llm_quota"),
+        ("rule", "llm_quota"),
+    ]
 
 
 def test_build_propagates_transient_error_for_worker_retry() -> None:
