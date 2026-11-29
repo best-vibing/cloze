@@ -90,6 +90,16 @@ def _is_cover(lines: list[Line], height: float, metadata: set[int], *, mixed: bo
     region_height = height * (0.5 if mixed else 1.0)
     if _marker(heading) in COVER:
         return len(lines) == 1 and _centered(heading) and _size(heading) >= 0.026 * region_height
+    if (
+        mixed
+        and 3 <= len(lines) <= 4
+        and lines[0] is heading
+        and _size(heading) >= 0.042 * region_height
+        and _short_label(heading)
+        and all(token.id in metadata for line in (heading, lines[-1]) for token in line)
+        and all(_short_label(line) and _size(line) <= 0.90 * _size(heading) for line in lines[1:])
+    ):
+        return True
     details = [line for line in lines if line is not heading]
     return (
         _size(heading) >= 0.042 * region_height

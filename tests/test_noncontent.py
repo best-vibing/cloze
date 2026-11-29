@@ -7,6 +7,7 @@ from cloze.cli.__main__ import main
 from cloze.core.extract.render import render_page
 from cloze.core.filter import filter_candidates
 from cloze.core.models import PageInfo, PageTokens, Policy, Token
+from cloze.core.noncontent import noncontent_ids
 from cloze.core.redact import encode_webp
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -144,6 +145,24 @@ def test_final_end_excludes_only_lower_slide() -> None:
     result = filter_candidates([page], POLICY)[0]
     assert {item.id for item in result.excluded if item.reason == "noncontent"} == {200}
     assert any(token_id < 200 for token_id in result.candidate_ids)
+
+
+def test_mixed_cover_keeps_only_learning_region_when_subtitle_is_large() -> None:
+    page = _page(
+        (0.21, 18, "Example Course"),
+        (0.27, 16, "Orientation and"),
+        (0.29, 16, "Overview"),
+        (0.34, 14, "Example Lecturer"),
+        (0.57, 14, "Learning Goals"),
+        (0.63, 12, "Explain how the model generates text."),
+    )
+    lines = [[token for token in page.tokens if token.line_id == i] for i in range(6)]
+    cover_metadata = {token.id for line in (lines[0], lines[3]) for token in line}
+
+    assert noncontent_ids(page, lines, set(), cover_metadata, first=True, last=False) == {
+        token.id for line in lines[:4] for token in line
+    }
+    assert not noncontent_ids(page, lines, set(), set(), first=True, last=False)
 
 
 def test_code_ocr_and_incomplete_text_are_preserved() -> None:
