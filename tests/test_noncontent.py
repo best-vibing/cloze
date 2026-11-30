@@ -7,7 +7,6 @@ from cloze.cli.__main__ import main
 from cloze.core.extract.render import render_page
 from cloze.core.filter import filter_candidates
 from cloze.core.models import PageInfo, PageTokens, Policy, Token
-from cloze.core.noncontent import noncontent_ids
 from cloze.core.redact import encode_webp
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -147,22 +146,54 @@ def test_final_end_excludes_only_lower_slide() -> None:
     assert any(token_id < 200 for token_id in result.candidate_ids)
 
 
-def test_mixed_cover_keeps_only_learning_region_when_subtitle_is_large() -> None:
+@pytest.mark.parametrize(
+    ("subtitles", "lecturer", "left_aligned", "excluded"),
+    [
+        ([(0.27, 16, "Orientation and"), (0.293, 16, "Overview")], "Example Lecturer", True, True),
+        ([(0.27, 16, "Orientation overview")], "Example Lecturer", False, True),
+        ([(0.27, 16, "Overview"), (0.293, 16, "Key Terms")], "Example Lecturer", True, False),
+        ([(0.27, 16, "Orientation and"), (0.293, 9, "Overview")], "Example Lecturer", True, False),
+        ([(0.27, 17, "Orientation and"), (0.293, 17, "Overview")], "Example Lecturer", True, False),
+        (
+            [(0.25, 16, "Orientation and"), (0.273, 16, "Overview"), (0.30, 16, "Key Terms")],
+            "Example Lecturer",
+            True,
+            False,
+        ),
+        ([(0.27, 16, "Orientation and"), (0.293, 16, "Overview")], "Unknown Lecturer", True, False),
+    ],
+)
+def test_mixed_cover_uses_repeated_footer_and_preserves_learning_content(
+    subtitles: list[tuple[float, float, str]], lecturer: str, left_aligned: bool, excluded: bool
+) -> None:
     page = _page(
         (0.21, 18, "Example Course"),
-        (0.27, 16, "Orientation and"),
-        (0.29, 16, "Overview"),
-        (0.34, 14, "Example Lecturer"),
+        *subtitles,
+        (0.34, 14, lecturer),
         (0.57, 14, "Learning Goals"),
         (0.63, 12, "Explain how the model generates text."),
     )
-    lines = [[token for token in page.tokens if token.line_id == i] for i in range(6)]
-    cover_metadata = {token.id for line in (lines[0], lines[3]) for token in line}
-
-    assert noncontent_ids(page, lines, set(), cover_metadata, first=True, last=False) == {
-        token.id for line in lines[:4] for token in line
-    }
-    assert not noncontent_ids(page, lines, set(), set(), first=True, last=False)
+    if left_aligned:
+        for token in page.tokens:
+            x0, y0, x1, y1 = token.bbox
+            if y0 < 0.5:
+                token.bbox = (x0 - 0.17, y0, x1 - 0.17, y1)
+    following = [
+        _page(
+            (0.2, 16, f"Learning topic {number}"),
+            (0.92, 10, "Example Course"),
+            (0.95, 10, "Example Lecturer"),
+            page_no=number,
+        )
+        for number in (2, 3)
+    ]
+    result = filter_candidates([page, *following], POLICY)[0]
+    noncontent = {item.id for item in result.excluded if item.reason == "noncontent"}
+    assert bool(noncontent) == excluded
+    if excluded:
+        subtitle_ids = {token.id for token in page.tokens if 1 <= token.line_id <= len(subtitles)}
+        assert subtitle_ids <= noncontent
+    assert any(token.id in result.candidate_ids for token in page.tokens if token.bbox[1] > 0.5)
 
 
 def test_code_ocr_and_incomplete_text_are_preserved() -> None:
