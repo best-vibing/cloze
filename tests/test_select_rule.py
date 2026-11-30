@@ -7,7 +7,7 @@ from cloze.core.filter import filter_candidates
 from cloze.core.models import PageCandidates, PageInfo, PageTokens, Policy, Selection, Token
 from cloze.core.phrase import MAX_PHRASE_TOKENS
 from cloze.core.redact import PAD_RATIO, blank_bbox
-from cloze.core.select.rule import build_doc_stats, select_rule
+from cloze.core.select.rule import build_doc_stats, select_rule, target_count
 
 SAMPLE = Path(__file__).parent / "fixtures" / "sample.pdf"
 
@@ -57,7 +57,9 @@ def test_bold_and_large_words_are_selected_first() -> None:
 
 
 def test_at_most_two_per_line() -> None:
-    tokens = [_token(i, f"word{'x' * i}", line_id=0, size=24.0) for i in range(5)]
+    # 줄 0의 단어를 먼저 뽑히게 하려고 굵게 쓴다. 예전에는 24pt로 썼는데, 그러면 본문에 다시
+    # 나오지 않는 제목급 단어가 되어 순위 맨 뒤로 가므로 줄당 상한을 시험하지 못한다.
+    tokens = [_token(i, f"word{'x' * i}", line_id=0, font="Helvetica-Bold") for i in range(5)]
     tokens += [_token(i, f"body{'y' * i}", line_id=i) for i in range(5, 10)]
     selected = _select(tokens, density=40.0)
     assert len(selected) == 4
@@ -105,7 +107,10 @@ def test_auto_preset_behaves_like_concept() -> None:
     assert auto == concept
 
 
-def test_fixture_selects_headings_and_bold_first() -> None:
+def test_fixture_selects_bold_body_term_over_title_only_heading() -> None:
+    """예전에는 제목 구 Gradient Descent가 뽑히는 것을 고정했다. 그 쪽 본문에는 gradient도
+    descent도 다시 나오지 않아 라벨 기준(label-guide.md 3절)으로는 떠올릴 근거가 없는 애매 칸이다.
+    #40 1차 라벨 시트에서 이런 제목 줄 칸이 많아, 제목에만 있는 단어는 뒤로 보내도록 바꿨다."""
     pages = extract_tokens(SAMPLE.read_bytes())
     policy = Policy(seed=1, preset="concept")
     candidates = filter_candidates(pages, policy)
@@ -113,9 +118,49 @@ def test_fixture_selects_headings_and_bold_first() -> None:
     selection = select_rule(pages[0], candidates[0], policy, set(), stats)
     words = {token.id: token.text for token in pages[0].tokens}
     texts = {" ".join(words[id_] for id_ in span) for span in selection.spans}
-    # 제목 줄의 굵고 큰 두 단어는 구 하나로 묶인다.
-    assert {"Gradient Descent", "Momentum"} <= texts
+    assert "Momentum" in texts
+    assert not texts & {"Gradient Descent", "Gradient", "Descent"}
     assert not texts & {"Cloze", "Sample", "Handbook", "the", "over-"}
+
+
+def _titled_page(title: list[Token], body: list[str], filler: int = 0) -> list[Token]:
+    """title 뒤에 본문 단어와 서로 다른 평범한 단어 filler개를 본문 9줄에 돌려 가며 둔다.
+    제목 줄이 문서 줄의 상위 10%에 들어야 제목급이 되므로 본문 줄 수를 9로 묶는다."""
+    start = max(token.id for token in title) + 1
+    texts = [*body, *(f"filler{'z' * i}" for i in range(filler))]
+    line0 = max(token.line_id for token in title) + 1
+    return [
+        *title,
+        *(_token(start + i, text, line_id=line0 + i % 9) for i, text in enumerate(texts)),
+    ]
+
+
+def test_title_only_word_rarely_becomes_a_blank() -> None:
+    # 예전에는 크기(0.35)와 제목(0.20) 신호를 함께 받아 굵은 본문 단어(0.25)를 이겼다.
+    tokens = _titled_page([_token(0, "Backend", size=24.0)], ["Momentum"], filler=18)
+    tokens[1] = tokens[1].model_copy(update={"fontname": "Helvetica-Bold"})
+    assert _select(tokens, density=5.0) == [1]
+
+
+def test_body_occurrence_of_title_word_stays_a_blank() -> None:
+    # 제목 단어가 본문에 다시 나오면 본문 쪽이 제목 신호를 받아 칸이 된다.
+    # 예전에는 제목 쪽이 크기 신호까지 받아 이겼다.
+    tokens = _titled_page([_token(0, "Gradient", size=18.0)], ["gradient"], filler=18)
+    assert _select(tokens, density=5.0) == [1]
+
+
+def test_title_only_words_fill_target_when_body_is_short() -> None:
+    title = [
+        _token(0, "Backend", line_id=0, size=24.0),
+        _token(1, "Overview", line_id=1, size=24.0),
+    ]
+    tokens = _titled_page(title, ["alpha", "beta", "gamma"], filler=15)
+    skip = frozenset(token.id for token in tokens if token.text.startswith("filler"))
+    page = PageTokens(page=PageInfo(page_no=1, width_pt=600, height_pt=800), tokens=tokens)
+    ids = [token.id for token in tokens if token.id not in skip]
+    candidates = PageCandidates(page_no=1, candidate_ids=ids, excluded=[])
+    assert target_count(page, candidates, Policy(seed=1, density=25.0)) == 5
+    assert _spans(tokens, density=25.0, skip=skip) == [[0], [1], [2], [3], [4]]
 
 
 def _word(id_: int, text: str, line_id: int = 0, size: float = 12.0, bold: bool = True) -> Token:
