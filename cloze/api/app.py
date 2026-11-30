@@ -18,6 +18,26 @@ from cloze.infra.db import make_engine, make_sessionmaker
 from cloze.infra.storage import LocalStorage
 
 UNSAFE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+# [가설] multipart 경계·필드 헤더·preset 몫. 파일 한도 위로 이만큼만 더 받는다.
+MULTIPART_SLACK_BYTES = 64 * 1024
+
+
+def _reject_upload_early(request: Request, limit: int) -> Response | None:
+    """업로드 본문을 읽기 전에 거절할 응답. FastAPI는 multipart 본문을 다 받은 뒤에
+    의존성(current_user)을 풀기 때문에, 쿠키 서명과 크기는 여기서 먼저 본다.
+    사용자·session_version 확인은 그대로 current_user가 한다."""
+    if request.method != "POST" or request.url.path != "/documents":
+        return None
+    if auth.signed_session(request) is None:
+        return errors.error_response("unauthorized", "로그인이 필요해요.")
+    length = request.headers.get("content-length", "")
+    # 길이를 모르는(chunked) 본문은 크기를 미리 볼 수 없어 받지 않는다.
+    # 브라우저 FormData 업로드는 늘 보낸다.
+    if not length.isdigit():
+        return errors.error_response("invalid_request", "요청 형식이 올바르지 않아요.")
+    if int(length) > limit:
+        return errors.error_response("file_too_large", "파일이 너무 커요.")
+    return None
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -59,6 +79,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if request.method in UNSAFE_METHODS and request.headers.get("origin") != origin:
             return errors.error_response("forbidden_origin", "다른 곳에서 보낸 요청은 받지 않아요.")
         return await call_next(request)
+
+    upload_limit = settings.upload_max_bytes + MULTIPART_SLACK_BYTES
+
+    @app.middleware("http")
+    async def check_upload(
+        request: Request, call_next: Callable[[Request], Awaitable[Response]]
+    ) -> Response:
+        rejected = _reject_upload_early(request, upload_limit)
+        return rejected if rejected is not None else await call_next(request)
 
     # 라우터는 여기에 추가한다(마운트보다 앞).
     app.include_router(auth.router)

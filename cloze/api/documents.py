@@ -67,7 +67,7 @@ async def upload(
 
     pages = await check_pdf(pdf, settings)
     filename = (file.filename or "document.pdf")[:255]
-    storage = LocalStorage(settings.storage_dir)
+    storage: LocalStorage = request.app.state.storage  # create_app이 한 번 만든다(#127)
     document = await save_document(db, storage, user.id, filename, pdf, pages)
     # 같은 PDF를 늦게 올린 요청이 고유 인덱스에서 기다리지 않게 바로 커밋한다(save_document 참고).
     await db.commit()

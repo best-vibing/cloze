@@ -1,10 +1,11 @@
 """POST /documents(#50). DB가 필요하다: 로컬에 없으면 건너뛰고 CI에서는 실패시킨다."""
 
 import asyncio
+import json
 import os
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator, MutableMapping
 from pathlib import Path
 from typing import Any
 
@@ -67,8 +68,8 @@ def enqueued(monkeypatch: pytest.MonkeyPatch) -> list[uuid.UUID]:
     return calls
 
 
-def _client(tmp_path: Path, **overrides: Any) -> TestClient:
-    settings = Settings(
+def _settings(tmp_path: Path, **overrides: Any) -> Settings:
+    return Settings(
         public_origin=ORIGIN,
         static_dir=tmp_path / "no-frontend",
         storage_dir=tmp_path / "storage",
@@ -77,17 +78,64 @@ def _client(tmp_path: Path, **overrides: Any) -> TestClient:
         cookie_secure=False,
         **overrides,
     )
+
+
+def _client(tmp_path: Path, **overrides: Any) -> TestClient:
     options = {"loop_factory": asyncio.SelectorEventLoop}
-    return TestClient(create_app(settings), headers={"Origin": ORIGIN}, backend_options=options)
+    app = create_app(_settings(tmp_path, **overrides))
+    return TestClient(app, headers={"Origin": ORIGIN}, backend_options=options)
+
+
+def _cookie(user_id: uuid.UUID) -> str:
+    return sign({"uid": str(user_id), "ver": 0, "exp": time.time() + 60}, SECRET.encode())
+
+
+def _unread_upload(tmp_path: Path, headers: dict[str, str]) -> tuple[int, str, int]:
+    """앱을 ASGI로 직접 불러 (상태, 오류 코드, 본문 조각을 읽은 횟수)를 돌려준다.
+
+    DB는 쓰지 않는다.
+    """
+    reads = 0
+
+    async def receive() -> dict[str, Any]:
+        nonlocal reads
+        reads += 1
+        # 미들웨어가 없으면 FastAPI가 이 조각을 끝까지 읽는다(3조각에서 끝낸다).
+        return {"type": "http.request", "body": b"x" * 1024, "more_body": reads < 3}
+
+    sent: list[MutableMapping[str, Any]] = []
+
+    async def send(message: MutableMapping[str, Any]) -> None:
+        sent.append(message)
+
+    # 실제 업로드처럼 multipart로 보낸다. Content-Type이 없으면 FastAPI가 본문을 읽지 않아
+    # 미들웨어가 없어도 통과해 버린다.
+    headers = {"origin": ORIGIN, "content-type": "multipart/form-data; boundary=b", **headers}
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/documents",
+        "raw_path": b"/documents",
+        "query_string": b"",
+        "root_path": "",
+        "headers": [(k.encode(), v.encode()) for k, v in headers.items()],
+        "client": ("test", 1),
+        "server": ("testserver", 80),
+    }
+    app = create_app(_settings(tmp_path))
+    asyncio.run(app(scope, receive, send), loop_factory=asyncio.SelectorEventLoop)
+    body = b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
+    return sent[0]["status"], json.loads(body)["error"]["code"], reads
 
 
 @pytest.fixture
 def client(tmp_path: Path, enqueued: list[uuid.UUID]) -> Iterator[TestClient]:
     user_id = _db(_new_user)
     with _client(tmp_path) as c:
-        c.cookies.set(
-            COOKIE, sign({"uid": str(user_id), "ver": 0, "exp": time.time() + 60}, SECRET.encode())
-        )
+        c.cookies.set(COOKIE, _cookie(user_id))
         yield c
 
 
@@ -159,9 +207,7 @@ def test_bad_requests_are_rejected(client: TestClient) -> None:
 def test_too_large_file_is_rejected(tmp_path: Path, enqueued: list[uuid.UUID]) -> None:
     user_id = _db(_new_user)
     with _client(tmp_path, upload_max_bytes=len(PDF) - 1) as c:
-        c.cookies.set(
-            COOKIE, sign({"uid": str(user_id), "ver": 0, "exp": time.time() + 60}, SECRET.encode())
-        )
+        c.cookies.set(COOKIE, _cookie(user_id))
         res = _upload(c)
     assert res.status_code == 413 and res.json()["error"]["code"] == "file_too_large"
     assert enqueued == []
@@ -183,3 +229,23 @@ def test_enqueue_failure_still_returns_202(
     assert res.status_code == 202
     blank_set, _ = _rows(res.json()["blank_set_id"])
     assert blank_set.status == "queued"
+
+
+# 아래 셋은 미들웨어가 본문을 읽기 전에 거절하는지 본다. DB가 필요 없어 로컬에서도 돈다.
+def test_upload_without_login_is_rejected_before_reading_body(tmp_path: Path) -> None:
+    status, code, reads = _unread_upload(tmp_path, {"content-length": str(25 * 1024 * 1024)})
+    assert (status, code, reads) == (401, "unauthorized", 0)
+
+
+def test_upload_over_limit_is_rejected_before_reading_body(tmp_path: Path) -> None:
+    cookie = f"{COOKIE}={_cookie(uuid.uuid4())}"
+    status, code, reads = _unread_upload(
+        tmp_path, {"cookie": cookie, "content-length": str(25 * 1024 * 1024)}
+    )
+    assert (status, code, reads) == (413, "file_too_large", 0)
+
+
+def test_upload_without_content_length_is_rejected(tmp_path: Path) -> None:
+    cookie = f"{COOKIE}={_cookie(uuid.uuid4())}"
+    status, code, reads = _unread_upload(tmp_path, {"cookie": cookie})
+    assert (status, code, reads) == (422, "invalid_request", 0)
