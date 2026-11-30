@@ -266,6 +266,7 @@ permanent로 전달한다. 종료는 자동 재시도하거나 생성 기록을 
 | `too_many_running` | 429 | 사용자의 진행 중 세트 수 초과 |
 | `too_many_login_attempts` | 429 | 로그인 실패가 짧은 시간에 반복됨 |
 | `service_limit_exceeded` | 503 | 서비스 전체의 하루 Gemini 호출 상한 초과. 작업을 등록하지 않고 거절한다 |
+| `queue_unavailable` | 503 | 작업 큐(Redis)에 등록하지 못함. 만든 세트를 지웠으므로 같은 `Idempotency-Key`로 다시 보내면 새로 만든다 |
 
 한도의 초기값은 [신뢰성 설계](reliability.md) 5절에 둔다.
 

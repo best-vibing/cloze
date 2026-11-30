@@ -26,7 +26,9 @@ def _reject_upload_early(request: Request, limit: int) -> Response | None:
     """업로드 본문을 읽기 전에 거절할 응답. FastAPI는 multipart 본문을 다 받은 뒤에
     의존성(current_user)을 풀기 때문에, 쿠키 서명과 크기는 여기서 먼저 본다.
     사용자·session_version 확인은 그대로 current_user가 한다."""
-    if request.method != "POST" or request.url.path != "/documents":
+    # url.path에는 root_path(--root-path로 띄운 접두사)가 붙어 있어 떼고 비교한다.
+    path = request.url.path.removeprefix(request.scope.get("root_path", ""))
+    if request.method != "POST" or path != "/documents":
         return None
     if auth.signed_session(request) is None:
         return errors.error_response("unauthorized", "로그인이 필요해요.")
@@ -70,6 +72,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     errors.install(app)
     origin = settings.public_origin.rstrip("/")
 
+    # 나중에 등록한 미들웨어가 바깥에서 먼저 돈다. Origin 검사가 먼저 돌도록 이것을 먼저 등록한다.
+    upload_limit = settings.upload_max_bytes + MULTIPART_SLACK_BYTES
+
+    @app.middleware("http")
+    async def check_upload(
+        request: Request, call_next: Callable[[Request], Awaitable[Response]]
+    ) -> Response:
+        rejected = _reject_upload_early(request, upload_limit)
+        return rejected if rejected is not None else await call_next(request)
+
     @app.middleware("http")
     async def check_origin(
         request: Request, call_next: Callable[[Request], Awaitable[Response]]
@@ -79,15 +91,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if request.method in UNSAFE_METHODS and request.headers.get("origin") != origin:
             return errors.error_response("forbidden_origin", "다른 곳에서 보낸 요청은 받지 않아요.")
         return await call_next(request)
-
-    upload_limit = settings.upload_max_bytes + MULTIPART_SLACK_BYTES
-
-    @app.middleware("http")
-    async def check_upload(
-        request: Request, call_next: Callable[[Request], Awaitable[Response]]
-    ) -> Response:
-        rejected = _reject_upload_early(request, upload_limit)
-        return rejected if rejected is not None else await call_next(request)
 
     # 라우터는 여기에 추가한다(마운트보다 앞).
     app.include_router(auth.router)

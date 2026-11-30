@@ -89,6 +89,13 @@ async def upload(
     try:
         await enqueue(blank_set.id)
     except Exception:
-        # 세트는 이미 queued로 커밋됐다. 멈춘 세트는 정리 작업(#30)이 다시 등록한다.
-        logger.warning("세트 %s 작업 등록 실패, queued로 남김", blank_set.id, exc_info=True)
+        # queued로 남기면 같은 키의 재요청이 등록 없이 그 세트를 돌려줘 끝나지 않는다.
+        # 세트를 지우고 5xx로 답한다: 화면이 같은 키로 다시 보내면 새로 만들어 등록한다.
+        # 등록은 됐는데 응답만 실패했다면 워커는 지워진 세트를 찾지 못하고 그냥 끝난다.
+        logger.warning("세트 %s 작업 등록 실패, 세트를 지움", blank_set.id, exc_info=True)
+        await db.delete(blank_set)
+        await db.commit()
+        raise ApiError(
+            "queue_unavailable", "지금은 받을 수 없어요. 잠시 후 다시 보내 주세요."
+        ) from None
     return {"document_id": str(document.id), "blank_set_id": str(blank_set.id)}

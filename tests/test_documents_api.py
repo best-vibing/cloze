@@ -90,7 +90,9 @@ def _cookie(user_id: uuid.UUID) -> str:
     return sign({"uid": str(user_id), "ver": 0, "exp": time.time() + 60}, SECRET.encode())
 
 
-def _unread_upload(tmp_path: Path, headers: dict[str, str]) -> tuple[int, str, int]:
+def _unread_upload(
+    tmp_path: Path, headers: dict[str, str], root_path: str = ""
+) -> tuple[int, str, int]:
     """앱을 ASGI로 직접 불러 (상태, 오류 코드, 본문 조각을 읽은 횟수)를 돌려준다.
 
     DB는 쓰지 않는다.
@@ -117,10 +119,10 @@ def _unread_upload(tmp_path: Path, headers: dict[str, str]) -> tuple[int, str, i
         "http_version": "1.1",
         "method": "POST",
         "scheme": "http",
-        "path": "/documents",
-        "raw_path": b"/documents",
+        "path": f"{root_path}/documents",
+        "raw_path": f"{root_path}/documents".encode(),
         "query_string": b"",
-        "root_path": "",
+        "root_path": root_path,
         "headers": [(k.encode(), v.encode()) for k, v in headers.items()],
         "client": ("test", 1),
         "server": ("testserver", 80),
@@ -195,13 +197,13 @@ def test_bad_requests_are_rejected(client: TestClient) -> None:
     bad_key = _upload(client, "not-a-uuid")
     bad_preset = _upload(client, preset="everything")
     not_pdf = _upload(client, pdf=b"hello")
-    for res, code in (
-        (no_key, "invalid_request"),
-        (bad_key, "invalid_request"),
-        (bad_preset, "invalid_request"),
-        (not_pdf, "not_pdf"),
+    for res, status, code in (
+        (no_key, 422, "invalid_request"),
+        (bad_key, 422, "invalid_request"),
+        (bad_preset, 422, "invalid_request"),
+        (not_pdf, 415, "not_pdf"),
     ):
-        assert res.json()["error"]["code"] == code
+        assert (res.status_code, res.json()["error"]["code"]) == (status, code)
 
 
 def test_too_large_file_is_rejected(tmp_path: Path, enqueued: list[uuid.UUID]) -> None:
@@ -215,20 +217,26 @@ def test_too_large_file_is_rejected(tmp_path: Path, enqueued: list[uuid.UUID]) -
 
 def test_upload_needs_login(tmp_path: Path) -> None:
     with _client(tmp_path) as c:
-        assert _upload(c).json()["error"]["code"] == "unauthorized"
+        res = _upload(c)
+    assert (res.status_code, res.json()["error"]["code"]) == (401, "unauthorized")
 
 
-def test_enqueue_failure_still_returns_202(
-    client: TestClient, monkeypatch: pytest.MonkeyPatch
+def test_enqueue_failure_removes_set_so_same_key_can_retry(
+    client: TestClient, enqueued: list[uuid.UUID], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     async def broken(_: uuid.UUID) -> None:
         raise ConnectionError("redis down")
 
-    monkeypatch.setattr(documents, "enqueue", broken)
-    res = _upload(client)
-    assert res.status_code == 202
-    blank_set, _ = _rows(res.json()["blank_set_id"])
-    assert blank_set.status == "queued"
+    key = str(uuid.uuid4())
+    with monkeypatch.context() as patch:
+        patch.setattr(documents, "enqueue", broken)
+        res = _upload(client, key)
+    assert (res.status_code, res.json()["error"]["code"]) == (503, "queue_unavailable")
+
+    # 세트가 남아 있으면 같은 키의 재요청이 등록 없이 그 세트를 돌려줘 멈춘다.
+    again = _upload(client, key)
+    assert again.status_code == 202
+    assert enqueued == [uuid.UUID(again.json()["blank_set_id"])]
 
 
 # 아래 셋은 미들웨어가 본문을 읽기 전에 거절하는지 본다. DB가 필요 없어 로컬에서도 돈다.
@@ -249,3 +257,15 @@ def test_upload_without_content_length_is_rejected(tmp_path: Path) -> None:
     cookie = f"{COOKIE}={_cookie(uuid.uuid4())}"
     status, code, reads = _unread_upload(tmp_path, {"cookie": cookie})
     assert (status, code, reads) == (422, "invalid_request", 0)
+
+
+def test_upload_from_other_origin_is_rejected_first(tmp_path: Path) -> None:
+    other = {"origin": "http://evil.example", "content-length": str(25 * 1024 * 1024)}
+    status, code, reads = _unread_upload(tmp_path, other)
+    assert (status, code, reads) == (403, "forbidden_origin", 0)
+
+
+def test_upload_check_runs_under_root_path(tmp_path: Path) -> None:
+    length = {"content-length": str(25 * 1024 * 1024)}
+    status, code, reads = _unread_upload(tmp_path, length, root_path="/api")
+    assert (status, code, reads) == (401, "unauthorized", 0)
