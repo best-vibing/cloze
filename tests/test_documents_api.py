@@ -73,6 +73,7 @@ def _client(tmp_path: Path, **overrides: Any) -> TestClient:
         static_dir=tmp_path / "no-frontend",
         storage_dir=tmp_path / "storage",
         session_secret=SecretStr(SECRET),
+        image_signing_key=SecretStr("image-" + "y" * 32),
         cookie_secure=False,
         **overrides,
     )
