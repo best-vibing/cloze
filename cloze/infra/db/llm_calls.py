@@ -17,7 +17,9 @@ class LLMCallRow(Base):
     __tablename__ = "llm_calls"
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
-    set_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("blank_sets.id"))
+    # 세트 삭제 때의 외래 키 검사와 하루 상한 집계(created_at)가 순차 스캔이 되지 않게
+    # 인덱스를 둔다.
+    set_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("blank_sets.id"), index=True)
     page_no: Mapped[int | None]  # 분석 호출은 쪽이 없다
     kind: Mapped[str] = mapped_column(Text)  # analyze / select
     attempt: Mapped[int]  # ask_llm 한 번 안의 시도 번호
@@ -26,4 +28,6 @@ class LLMCallRow(Base):
     latency_ms: Mapped[float]
     input_tokens: Mapped[int | None]
     output_tokens: Mapped[int | None]
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), index=True
+    )

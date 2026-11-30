@@ -44,15 +44,18 @@ async def process_set(set_id: str) -> None:
 
     logger.info("세트 %s 받음", set_id)
     engine = make_engine(_settings)
-    client = GeminiClient(_settings)
     try:
-        await run_set(
-            uuid.UUID(set_id),
-            make_sessionmaker(engine),
-            LocalStorage(_settings.storage_dir),
-            client.ask_llm,
-        )
+        client = GeminiClient(_settings)  # 만들다 실패해도 엔진은 닫는다
+        try:
+            await run_set(
+                uuid.UUID(set_id),
+                make_sessionmaker(engine),
+                LocalStorage(_settings.storage_dir),
+                client.ask_llm,
+                model=_settings.gemini_model,
+            )
+        finally:
+            await client.aclose()
     finally:
-        await client.aclose()
         await engine.dispose()
     logger.info("세트 %s 끝", set_id)

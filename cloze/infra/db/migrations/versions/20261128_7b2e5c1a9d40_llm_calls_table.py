@@ -40,7 +40,11 @@ def upgrade() -> None:
         ),
         sa.PrimaryKeyConstraint("id", name=op.f("pk_llm_calls")),
     )
+    op.create_index(op.f("ix_llm_calls_set_id"), "llm_calls", ["set_id"])
+    op.create_index(op.f("ix_llm_calls_created_at"), "llm_calls", ["created_at"])
 
 
 def downgrade() -> None:
+    op.drop_index(op.f("ix_llm_calls_created_at"), table_name="llm_calls")
+    op.drop_index(op.f("ix_llm_calls_set_id"), table_name="llm_calls")
     op.drop_table("llm_calls")

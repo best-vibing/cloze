@@ -35,11 +35,14 @@ PDF = (Path(__file__).parent / "fixtures" / "sample.pdf").read_bytes()  # 3쪽
 
 
 class FakeLLM:
-    """n번째 호출(1부터)에서 일시적 오류를 낸다. 나머지는 형식 오류."""
+    """n번째 호출(1부터)에서 error(기본은 일시적 오류)를 낸다. 나머지는 형식 오류."""
 
-    def __init__(self, transient_at: int | None = None) -> None:
+    def __init__(
+        self, transient_at: int | None = None, error: type[Exception] = LLMTransientError
+    ) -> None:
         self.calls = 0
         self.transient_at = transient_at
+        self.error = error
 
     async def __call__(self, prompt: str, schema: dict[str, Any], /, **kwargs: Any) -> Any:
         self.calls += 1
@@ -47,7 +50,7 @@ class FakeLLM:
         record = LLMAttempt(self.calls, "transient" if transient else "invalid", 1.0, 1, 1, "m")
         kwargs["on_attempt"](record)
         if transient:
-            raise LLMTransientError("down")
+            raise self.error("down")
         raise LLMInvalidResponse("bad")
 
 
@@ -120,9 +123,12 @@ def test_set_runs_to_done(tmp_path: Path) -> None:
     async def test(sessions: Sessions) -> None:
         storage = LocalStorage(tmp_path)
         set_id = await _new_set(sessions, storage)
-        await run_set(set_id, sessions, storage, FakeLLM())
+        await run_set(set_id, sessions, storage, FakeLLM(), model="m-test")
         blank_set, pages, calls = await _state(sessions, set_id)
         assert (blank_set.status, pages, blank_set.progress_done) == ("done", 3, 3)
+        # 직접 고른 방식은 그대로 적용한 방식이다(null은 "분석 전에 끝남"뿐).
+        assert (blank_set.preset_applied, blank_set.model) == ("concept", "m-test")
+        assert blank_set.prompt_version is not None
         assert blank_set.run_count == 1 and blank_set.finished_at is not None
         assert len(calls) == 6  # 쪽마다 선택 시도 2번(형식 오류 → 1회 재시도)
         async with sessions() as session:
@@ -187,6 +193,15 @@ def test_run_limit_ends_set(tmp_path: Path) -> None:
         blank_set, pages, _ = await _state(sessions, last_try)
         assert (blank_set.status, blank_set.error_code, pages) == ("partial", None, 1)
 
+        # 일시적 오류가 아닌 예외도 같다: 상한 전이면 던지고, 마지막 실행이면 partial로 끝낸다.
+        broken = await _new_set(sessions, storage)
+        with pytest.raises(RuntimeError):
+            await run_set(broken, sessions, storage, FakeLLM(transient_at=3, error=RuntimeError))
+        last_broken = await _new_set(sessions, storage, run_count=3)
+        await run_set(last_broken, sessions, storage, FakeLLM(transient_at=3, error=RuntimeError))
+        blank_set, pages, _ = await _state(sessions, last_broken)
+        assert (blank_set.status, pages) == ("partial", 1)
+
     _run(test)
 
 
@@ -209,6 +224,20 @@ def test_finished_deleted_and_unreadable_sets(tmp_path: Path) -> None:
         await run_set(deleted, sessions, storage, FakeLLM())
         blank_set, pages, _ = await _state(sessions, deleted)
         assert (blank_set.status, blank_set.error_code, pages) == ("failed", "document_deleted", 0)
+
+        # 원본이 없으면 다시 해도 같으니 상한까지 돌지 않고 바로 끝낸다.
+        missing = await _new_set(sessions, storage)
+        async with sessions() as session:
+            row = await session.get(BlankSetRow, missing)
+            assert row is not None
+            (tmp_path / source_key(row.document_id)).unlink()
+        await run_set(missing, sessions, storage, FakeLLM())
+        blank_set, _, _ = await _state(sessions, missing)
+        assert (blank_set.status, blank_set.error_code, blank_set.run_count) == (
+            "failed",
+            "processing_failed",
+            1,
+        )
 
         blank = pdfium.PdfDocument.new()
         blank.new_page(100, 100)
