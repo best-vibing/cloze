@@ -317,6 +317,11 @@ def test_remake_makes_new_set_once_per_key(client: TestClient, enqueued: list[uu
     assert (different.status_code, different.json()["error"]["code"]) == (422, "invalid_request")
     new_key = _remake(client, uploaded["document_id"], str(uuid.uuid4()))
     assert new_key.status_code == 202
+    # 업로드에 쓴 키를 다시 만들기에 보내면 지문이 달라 거절한다.
+    upload_key = str(uuid.uuid4())
+    assert _upload(client, upload_key).status_code == 202
+    reused = _remake(client, uploaded["document_id"], upload_key)
+    assert (reused.status_code, reused.json()["error"]["code"]) == (422, "invalid_request")
 
 
 def test_delete_hides_document_everywhere(tmp_path: Path, client: TestClient) -> None:
@@ -326,6 +331,7 @@ def test_delete_hides_document_everywhere(tmp_path: Path, client: TestClient) ->
     with _client(tmp_path) as other:
         other.cookies.set(COOKIE, _cookie(other_user))
         assert other.delete(f"/documents/{doc}").status_code == 404  # 남의 문서
+        assert _remake(other, doc, str(uuid.uuid4())).status_code == 404
 
     assert client.delete(f"/documents/{doc}").status_code == 204
     assert client.get("/documents").json() == []
@@ -338,3 +344,23 @@ def test_delete_hides_document_everywhere(tmp_path: Path, client: TestClient) ->
         assert (res.status_code, res.json()["error"]["code"]) == (404, "not_found")
     # 지운 뒤 같은 PDF를 올리면 새 문서가 된다(계약 4절).
     assert _upload(client).json()["document_id"] != doc
+
+
+def test_list_hides_document_whose_set_was_removed(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def broken(_: uuid.UUID) -> None:
+        raise ConnectionError("redis down")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(documents, "enqueue", broken)
+        assert _upload(client).status_code == 503  # 문서는 남고 세트만 지워진다
+    assert client.get("/documents").json() == []
+
+
+def test_resent_upload_for_deleted_document_is_not_found(client: TestClient) -> None:
+    key = str(uuid.uuid4())
+    uploaded = _upload(client, key).json()
+    assert client.delete(f"/documents/{uploaded['document_id']}").status_code == 204
+    res = _upload(client, key)  # 응답을 잃은 첫 탭이 같은 키로 다시 보냄
+    assert (res.status_code, res.json()["error"]["code"]) == (404, "not_found")

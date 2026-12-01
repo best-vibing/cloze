@@ -14,7 +14,7 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, File, Form, Header, Request, Response, UploadFile
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import exists, select
 
 from cloze.api.auth import Db, current_user
 from cloze.api.errors import ApiError
@@ -42,10 +42,20 @@ async def enqueue(set_id: uuid.UUID) -> None:
     await process_set.kiq(str(set_id))
 
 
-def _accepted(blank_set: BlankSetRow, request_hash: str) -> dict[str, str]:
+async def _accepted(db: Db, blank_set: BlankSetRow, request_hash: str) -> dict[str, str]:
+    """같은 요청 키로 이미 만든 세트를 돌려준다."""
     if blank_set.request_hash != request_hash:
         raise ApiError("invalid_request", _DIFFERENT)
+    document = await db.get(DocumentRow, blank_set.document_id)
+    if document is None or document.deleted_at is not None:
+        # 응답을 잃은 사이 다른 탭에서 문서를 지웠다. 202를 주면 폴링이 바로 404를 받으므로
+        # 다시 만들기(_my_document)와 같게 not_found로 답한다(#157 리뷰).
+        raise _not_found()
     return {"document_id": str(blank_set.document_id), "blank_set_id": str(blank_set.id)}
+
+
+def _not_found() -> ApiError:
+    return ApiError("not_found", "찾을 수 없어요.")
 
 
 def _hash(text: str) -> str:
@@ -78,11 +88,13 @@ async def _my_document(db: Db, user: UserRow, document_id: str) -> DocumentRow:
     try:
         parsed = uuid.UUID(document_id)
     except ValueError:
-        raise ApiError("not_found", "찾을 수 없어요.") from None  # 모양이 틀린 ID도 같게 답한다
+        raise _not_found() from None  # 모양이 틀린 ID도 같게 답한다
     document = await db.get(DocumentRow, parsed)
     if document is None or document.owner_id != user.id or document.deleted_at is not None:
         logger.info("문서 %s 없음·남의 것·삭제 표시됨(요청 사용자 %s)", document_id, user.id)
-        raise ApiError("not_found", "찾을 수 없어요.")
+        raise _not_found()
+    # 이 확인과 세트 넣기 사이에 삭제가 커밋되면 지운 문서에 세트가 생길 수 있다. 워커가 시작할 때
+    # deleted_at을 보고 document_deleted로 끝내므로(#52) 잠그지 않고 감수한다.
     return document
 
 
@@ -108,7 +120,7 @@ async def upload(
     # 멈춘 세트의 재등록은 정리 작업 한 곳에서만 한다(신뢰성 설계 1.1, #30: v1에는 없다).
     existing = await find_by_idempotency_key(db, user.id, key)
     if existing is not None:
-        return _accepted(existing, request_hash)
+        return await _accepted(db, existing, request_hash)
 
     pages = await check_pdf(pdf, settings)
     filename = (file.filename or "document.pdf")[:255]
@@ -128,7 +140,7 @@ async def upload(
     )
     earlier = await _start(db, new)
     if earlier is not None:  # 같은 키가 거의 동시에 두 번 왔다
-        return _accepted(earlier, request_hash)
+        return await _accepted(db, earlier, request_hash)
     return {"document_id": str(document.id), "blank_set_id": str(new.id)}
 
 
@@ -146,7 +158,7 @@ async def remake(
     key = str(idempotency_key)
     existing = await find_by_idempotency_key(db, user.id, key)
     if existing is not None:
-        return {"blank_set_id": _accepted(existing, request_hash)["blank_set_id"]}
+        return {"blank_set_id": (await _accepted(db, existing, request_hash))["blank_set_id"]}
 
     # 새 seed만 정한다. 이전 세트에서 쓴 칸을 피하는 것은 워커가 한다(#52).
     new = BlankSetRow(
@@ -160,7 +172,7 @@ async def remake(
     )
     earlier = await _start(db, new)
     if earlier is not None:
-        return {"blank_set_id": _accepted(earlier, request_hash)["blank_set_id"]}
+        return {"blank_set_id": (await _accepted(db, earlier, request_hash))["blank_set_id"]}
     return {"blank_set_id": str(new.id)}
 
 
@@ -182,7 +194,12 @@ async def list_documents(db: Db, user: User) -> list[DocumentOut]:
     documents = (
         await db.scalars(
             select(DocumentRow)
-            .where(DocumentRow.owner_id == user.id, DocumentRow.deleted_at.is_(None))
+            .where(
+                DocumentRow.owner_id == user.id,
+                DocumentRow.deleted_at.is_(None),
+                # 등록에 실패해 세트를 지운 문서(#142)는 올리지 않은 것과 같으니 숨긴다.
+                exists().where(BlankSetRow.document_id == DocumentRow.id),
+            )
             .order_by(DocumentRow.created_at.desc())
         )
     ).all()
