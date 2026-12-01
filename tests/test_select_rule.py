@@ -6,6 +6,7 @@ from cloze.core.extract import extract_tokens
 from cloze.core.filter import filter_candidates
 from cloze.core.models import (
     Excluded,
+    ExcludeReason,
     PageCandidates,
     PageInfo,
     PageTokens,
@@ -151,7 +152,7 @@ def test_title_only_word_rarely_becomes_a_blank() -> None:
 
 
 @pytest.mark.parametrize("reason", ["header_footer", "footer_phrase"])
-def test_footer_occurrence_does_not_count_as_body(reason: str) -> None:
+def test_footer_occurrence_does_not_count_as_body(reason: ExcludeReason) -> None:
     # 과목명처럼 바닥글에 반복되는 단어는 칸을 떠올릴 근거가 아니므로 본문 단어로 세지 않는다.
     tokens = _titled_page([_token(0, "Backend", size=24.0)], ["Momentum"], filler=18)
     tokens[1] = tokens[1].model_copy(update={"fontname": "Helvetica-Bold"})
