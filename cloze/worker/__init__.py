@@ -1,4 +1,8 @@
-"""Taskiq 브로커와 작업. 실행: uv run taskiq worker cloze.worker:broker --max-async-tasks 1"""
+"""Taskiq 브로커와 작업.
+
+실행: uv run taskiq worker cloze.worker:broker --workers 1 --max-async-tasks 1
+--workers를 빼면 taskiq 기본값 2개가 뜬다(신뢰성 설계 5절의 워커 수와 Gemini 동시 상한이 어긋남).
+"""
 
 import logging
 import uuid
