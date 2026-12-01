@@ -113,7 +113,15 @@
           <div class="head">
             <strong class="name">{doc.filename}</strong>
             {#if confirming === doc.document_id}
-              <span class="confirm">
+              <!-- 확인 중에는 Esc로도 취소한다. 포커스가 "취소"나 "지우기"에 있을 때 키가 여기로 올라온다. -->
+              <span
+                class="confirm"
+                role="group"
+                aria-label="{doc.filename} 지우기 확인"
+                onkeydown={(e) => {
+                  if (e.key === "Escape" && deleting === null) cancel(doc.document_id);
+                }}
+              >
                 <span>지우면 이 자료의 빈칸과 풀이 기록도 사라지고 되돌릴 수 없어요.</span>
                 <button
                   type="button"
