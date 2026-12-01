@@ -300,3 +300,99 @@ def test_too_long_answer_is_rejected(client: TestClient, seed: Seed) -> None:
     made = seed.blank_set(owner)
     body = _submit(_as(client, owner), made.set_id, {made.blank_ids[0]: "x" * 201})
     assert (body["status"], body["error"]["code"]) == (422, "invalid_request")
+
+
+# --- 시도 목록 ---
+
+
+def _attempts(c: TestClient, set_id: uuid.UUID | str) -> Any:
+    res = c.get(f"/blank-sets/{set_id}/attempts")
+    return res.status_code, res.json()
+
+
+def test_list_shows_first_and_review(client: TestClient, seed: Seed) -> None:
+    owner = seed.user()
+    made = seed.blank_set(owner)
+    c = _as(client, owner)
+    first = _submit(c, made.set_id, {made.blank_ids[0]: "mitochondria"})
+    c.post(f"/attempts/{first['attempt_id']}/reveal")
+    second = _submit(c, made.set_id, {})
+
+    status, body = _attempts(c, made.set_id)
+    assert status == 200
+    assert [a["attempt_id"] for a in body] == [first["attempt_id"], second["attempt_id"]]
+    assert set(body[0]) == {"attempt_id", "submitted_at", "score", "after_reveal", "revealed_at"}
+    assert (body[0]["after_reveal"], body[1]["after_reveal"]) == (False, True)
+    assert body[0]["score"] == pytest.approx(1 / 3)
+    assert body[0]["revealed_at"] is not None
+    assert body[1]["revealed_at"] is None
+
+
+def test_list_is_only_mine_and_hides_other_sets(client: TestClient, seed: Seed) -> None:
+    owner, other = seed.user(), seed.user()
+    made = seed.blank_set(owner)
+    _submit(_as(client, owner), made.set_id, {})
+    assert _attempts(_as(client, owner), seed.blank_set(owner).set_id) == (200, [])
+    status, body = _attempts(_as(client, other), made.set_id)
+    assert (status, body["error"]["code"]) == (404, "not_found")
+
+
+# --- 정답 공개 ---
+
+
+def test_reveal_returns_answers_and_keeps_first_time(client: TestClient, seed: Seed) -> None:
+    owner = seed.user()
+    made = seed.blank_set(owner)
+    c = _as(client, owner)
+    attempt = _submit(c, made.set_id, {})["attempt_id"]
+
+    res = c.post(f"/attempts/{attempt}/reveal")
+    assert res.status_code == 200
+    assert res.json() == {
+        "answers": dict(zip(made.blank_ids, [a for a, _ in ANSWERS], strict=True))
+    }
+    [saved] = seed.attempts(made.set_id)
+    first_time = saved.revealed_at
+    assert first_time is not None
+
+    assert c.post(f"/attempts/{attempt}/reveal").status_code == 200  # 다시 눌러도 된다
+    [saved] = seed.attempts(made.set_id)
+    assert saved.revealed_at == first_time  # 처음 본 시각은 바뀌지 않는다
+
+
+def test_reveal_is_post_only(client: TestClient, seed: Seed) -> None:
+    owner = seed.user()
+    made = seed.blank_set(owner)
+    c = _as(client, owner)
+    attempt = _submit(c, made.set_id, {})["attempt_id"]
+    assert c.get(f"/attempts/{attempt}/reveal").status_code == 405
+    [saved] = seed.attempts(made.set_id)
+    assert saved.revealed_at is None
+
+
+def test_reveal_hidden_attempts_are_not_found(client: TestClient, seed: Seed) -> None:
+    owner, other = seed.user(), seed.user()
+    made = seed.blank_set(owner)
+    attempt = _submit(_as(client, owner), made.set_id, {})["attempt_id"]
+
+    async def delete_document(session: AsyncSession) -> None:
+        doc_id = select(BlankSetRow.document_id).where(BlankSetRow.id == made.set_id)
+        await session.execute(
+            update(DocumentRow)
+            .where(DocumentRow.id.in_(doc_id))
+            .values(deleted_at=datetime.now(UTC))
+        )
+
+    cases: list[tuple[uuid.UUID, str]] = [
+        (other, attempt),  # 남의 시도
+        (owner, str(uuid.uuid4())),  # 없는 시도
+        (owner, "not-a-uuid"),  # 모양이 틀린 ID
+    ]
+    for user_id, attempt_id in cases:
+        res = _as(client, user_id).post(f"/attempts/{attempt_id}/reveal")
+        assert (res.status_code, res.json()["error"]["code"]) == (404, "not_found")
+    _run(delete_document)
+    res = _as(client, owner).post(f"/attempts/{attempt}/reveal")  # 삭제 표시한 문서의 시도
+    assert (res.status_code, res.json()["error"]["code"]) == (404, "not_found")
+    [saved] = seed.attempts(made.set_id)
+    assert saved.revealed_at is None

@@ -8,14 +8,17 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import DateTime, Float, ForeignKey, Index, exists, func, select
+from sqlalchemy import DateTime, Float, ForeignKey, Index, exists, func, select, update
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Mapped, mapped_column
 
 from cloze.core.grade import AnswerKey, BlankType
 from cloze.infra.db import Base
+from cloze.infra.db.blank_sets import BlankSetRow
 from cloze.infra.db.blanks import BlankRow
+from cloze.infra.db.documents import DocumentRow
+from cloze.infra.db.pages import Owner
 
 
 class AttemptRow(Base):
@@ -61,3 +64,40 @@ async def has_revealed(session: AsyncSession, set_id: uuid.UUID, user_id: uuid.U
         AttemptRow.revealed_at.is_not(None),
     )
     return bool(await session.scalar(select(exists(revealed))))
+
+
+async def list_attempts(
+    session: AsyncSession, set_id: uuid.UUID, user_id: uuid.UUID
+) -> list[AttemptRow]:
+    """이 사용자가 이 세트에 낸 시도. 먼저 낸 것부터."""
+    result = await session.execute(
+        select(AttemptRow)
+        .where(AttemptRow.set_id == set_id, AttemptRow.user_id == user_id)
+        .order_by(AttemptRow.submitted_at, AttemptRow.id)
+    )
+    return list(result.scalars())
+
+
+async def find_attempt(
+    session: AsyncSession, attempt_id: uuid.UUID
+) -> tuple[AttemptRow, Owner] | None:
+    """시도와, 내보내도 되는지 판단할 정보(시도를 낸 사용자, 문서 삭제 표시). 쿼리 하나."""
+    result = await session.execute(
+        select(AttemptRow, DocumentRow.deleted_at)
+        .join(BlankSetRow, BlankSetRow.id == AttemptRow.set_id)
+        .join(DocumentRow, DocumentRow.id == BlankSetRow.document_id)
+        .where(AttemptRow.id == attempt_id)
+    )
+    row = result.one_or_none()
+    if row is None:
+        return None
+    return row[0], Owner(row[0].user_id, row[1])
+
+
+async def mark_revealed(session: AsyncSession, attempt_id: uuid.UUID) -> None:
+    """처음 공개한 시각만 남긴다. 이미 있으면 그대로 둔다(같은 시도에서 다시 눌러도 같다)."""
+    await session.execute(
+        update(AttemptRow)
+        .where(AttemptRow.id == attempt_id, AttemptRow.revealed_at.is_(None))
+        .values(revealed_at=func.now())
+    )
