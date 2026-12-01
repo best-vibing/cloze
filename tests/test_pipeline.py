@@ -46,6 +46,18 @@ def test_prepare_preserves_low_text_pages_and_images(monkeypatch: pytest.MonkeyP
     assert [call.args[1] for call in render.call_args_list] == [1, 2]
 
 
+def test_prepare_reuses_saved_tokens_without_extracting(monkeypatch: pytest.MonkeyPatch) -> None:
+    saved = [page_with_text(1, "인공지능은 데이터를 학습한다")]
+    extract = Mock()
+    monkeypatch.setattr(pipeline, "extract_tokens", extract)
+    monkeypatch.setattr(pipeline, "render_page", Mock(return_value=Image.new("RGB", (2, 2))))
+
+    prepared = pipeline.prepare(b"test pdf", saved)
+
+    extract.assert_not_called()
+    assert [page.tokens for page in prepared] == saved
+
+
 def test_prepare_rejects_exactly_eighty_percent_low_text(monkeypatch: pytest.MonkeyPatch) -> None:
     pages = [page_with_text(1, "Readable body")] + [page_with_text(i, str(i)) for i in range(2, 6)]
     monkeypatch.setattr(pipeline, "extract_tokens", Mock(return_value=pages))

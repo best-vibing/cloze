@@ -19,6 +19,7 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from cloze.config import load_settings
+from cloze.core import pipeline
 from cloze.core.errors import LLMInvalidResponse, LLMTransientError
 from cloze.infra.db import make_engine, make_sessionmaker
 from cloze.infra.db.blank_sets import BlankSetRow
@@ -139,6 +140,36 @@ def test_set_runs_to_done(tmp_path: Path) -> None:
                 == 3
             )
         assert any(tmp_path.rglob("*.webp"))
+
+    _run(test)
+
+
+def test_second_set_reuses_saved_tokens(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def test(sessions: Sessions) -> None:
+        storage = LocalStorage(tmp_path)
+        first = await _new_set(sessions, storage)
+        await run_set(first, sessions, storage, FakeLLM())
+        async with sessions() as session:
+            done = await session.get_one(BlankSetRow, first)
+            again = BlankSetRow(
+                document_id=done.document_id,
+                requested_by=done.requested_by,
+                idempotency_key="k2",
+                request_hash="h",
+                preset_requested="concept",
+                seed=2,
+                progress_total=3,
+            )
+            session.add(again)
+            await session.commit()
+
+        def no_extract(_: bytes) -> None:
+            raise AssertionError("L2: 저장된 토큰이 있으면 다시 추출하지 않는다")
+
+        monkeypatch.setattr(pipeline, "extract_tokens", no_extract)
+        await run_set(again.id, sessions, storage, FakeLLM())
+        blank_set, pages, _ = await _state(sessions, again.id)
+        assert (blank_set.status, pages) == ("done", 3)
 
     _run(test)
 

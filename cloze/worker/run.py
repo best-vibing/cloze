@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from cloze.core.analyze import PRESETS
 from cloze.core.extract import EXTRACT_VERSION
-from cloze.core.models import Policy
+from cloze.core.models import PageTokens, Policy
 from cloze.core.pipeline import PageResult, PreparedPage, UnreadablePDFError, build, prepare
 from cloze.core.pipeline import analyze_document as analyze
 from cloze.core.redact import encode_webp
@@ -118,8 +118,9 @@ async def _process(
             await _finish(session, set_id, "failed", code)
             await session.commit()
         return
+    saved = await _saved_tokens(sessions, storage, document)
     try:
-        pages = await asyncio.to_thread(prepare, pdf)
+        pages = await asyncio.to_thread(prepare, pdf, saved)
     except UnreadablePDFError:
         async with sessions() as session:
             await _finish(session, set_id, "failed", "unreadable_pdf")
@@ -178,6 +179,35 @@ async def _process(
     async with sessions() as session:
         await _finish(session, set_id, "done")
         await session.commit()
+
+
+async def _saved_tokens(
+    sessions: Sessions, storage: LocalStorage, document: DocumentRow
+) -> list[PageTokens] | None:
+    """L2: 같은 추출 버전으로 모든 쪽의 토큰이 저장돼 있으면 다시 추출하지 않는다.
+
+    이미지는 다시 렌더링한다. 저장본은 손실 webp라 다시 쓰면 두 번 압축되고, 실측에서
+    디코딩이 렌더링보다 빠르지도 않았다. 오래 걸리는 쪽은 추출이다(긴 논문 23초).
+    """
+    async with sessions() as session:
+        keys = list(
+            await session.scalars(
+                select(PageRow.tokens_key)
+                .where(
+                    PageRow.document_id == document.id, PageRow.extract_version == EXTRACT_VERSION
+                )
+                .order_by(PageRow.page_no)
+            )
+        )
+    if len(keys) != document.page_count:  # 일부만 저장됐으면 처음부터 추출한다
+        return None
+    try:
+        return [
+            PageTokens.model_validate_json(await asyncio.to_thread(storage.read, key))
+            for key in keys
+        ]
+    except FileNotFoundError:
+        return None
 
 
 async def _document_deleted(session: AsyncSession, document_id: uuid.UUID) -> bool:
