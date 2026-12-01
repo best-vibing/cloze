@@ -171,7 +171,10 @@ def test_cleanup_purges_deleted_and_setless_documents(tmp_path: Path) -> None:
     async def test(sessions: Sessions) -> None:
         storage = LocalStorage(tmp_path)
         deleted, deleted_sets = await _document(sessions, storage, deleted=2 * GRACE, sets=["done"])
-        just_deleted, _ = await _document(sessions, storage, deleted=timedelta(minutes=5), sets=[])
+        # 세트가 있어야 지운 뒤 유예만 본다. 세트가 없으면 세트 없는 문서로 바로 지운다.
+        just_deleted, _ = await _document(
+            sessions, storage, deleted=timedelta(minutes=5), sets=["done"]
+        )
         setless, _ = await _document(sessions, storage, deleted=None, sets=[])
         alive, alive_sets = await _document(sessions, storage, deleted=None, sets=["done"])
 
