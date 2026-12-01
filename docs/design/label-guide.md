@@ -115,7 +115,7 @@ Get-ChildItem -LiteralPath $env:CLOZE_SAMPLES_DIR -File |
 
 ### 라벨 완결성 확인과 후보 비교
 
-2차 평가용 시트는 로컬에 저장된 파이프라인 결과로 만들 수 있다. 각 PDF는 새 출력 폴더에 실행한다. 각 폴더에는 같은 실행에서 생성된 모든 페이지 JSON, 가림 WebP, `--dump-stages` JSON이 있어야 한다. 여러 PDF는 `--document`를 반복한다.
+2차 평가용 시트는 로컬에 저장된 파이프라인 결과로 만들 수 있다. 각 PDF는 새 출력 폴더에 실행한다. 각 폴더에는 같은 실행에서 생성된 모든 페이지 JSON, 가림 WebP, `--dump-stages` JSON이 있어야 한다. `--document PDF DIR`의 PDF에는 실행할 때 사용한 원본 파일 이름을 적는다. 이름과 결과 폴더가 일치하지 않으면 기존 CSV를 보존한 채 멈춘다. 원본 이름이 없는 옛 결과는 최신 CLI로 다시 만든다. 여러 PDF는 `--document`를 반복한다.
 
 ```powershell
 uv run python -m cloze.cli.label_sheet from-pipeline --document sample.pdf out/gemini/sample --out out/labels/gemini.csv

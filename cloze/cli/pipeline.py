@@ -17,17 +17,23 @@ from cloze.infra.gemini import GeminiClient
 
 
 def run_pipeline(
-    pdf: bytes, policy: Policy, out: Path, *, rule_only: bool, dump_stages: bool
+    pdf: bytes, policy: Policy, out: Path, *, source_name: str, rule_only: bool, dump_stages: bool
 ) -> None:
-    asyncio.run(_run(pdf, policy, out, rule_only=rule_only, dump_stages=dump_stages))
+    asyncio.run(
+        _run(
+            pdf, policy, out, source_name=source_name, rule_only=rule_only, dump_stages=dump_stages
+        )
+    )
 
 
 async def _run(
-    pdf: bytes, policy: Policy, out: Path, *, rule_only: bool, dump_stages: bool
+    pdf: bytes, policy: Policy, out: Path, *, source_name: str, rule_only: bool, dump_stages: bool
 ) -> None:
     pages = prepare(pdf)
     run: dict[str, str | int] | None = (
-        {"id": uuid4().hex, "page_count": len(pages)} if dump_stages else None
+        {"id": uuid4().hex, "page_count": len(pages), "source_name": source_name}
+        if dump_stages
+        else None
     )
     client = None if rule_only else GeminiClient(load_settings())
     factory: Callable[[Literal["select"], int], AskSelectorLLM] | None = None

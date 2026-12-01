@@ -72,6 +72,7 @@ def test_from_pipeline_keeps_gemini_phrase_and_page_sources(
         b"fixture",
         Policy(density=50, preset="concept", seed=SEED),
         tmp_path,
+        source_name="sample.pdf",
         rule_only=False,
         dump_stages=True,
     )
@@ -113,13 +114,63 @@ def test_from_pipeline_keeps_gemini_phrase_and_page_sources(
     assert out.read_bytes() == original
 
 
+def test_from_pipeline_rejects_swapped_source_names(tmp_path: Path) -> None:
+    sample, twoup = PDFS
+    for name in PDFS:
+        cli_main(
+            [
+                "pipeline",
+                str(FIXTURES / name),
+                "--out",
+                str(tmp_path / name),
+                "--rule-only",
+                "--dump-stages",
+                "--density",
+                "5",
+            ]
+        )
+
+    out = tmp_path / "labels.csv"
+    args = ["from-pipeline", "--out", str(out), "--force"]
+    main(
+        [
+            *args,
+            "--document",
+            sample,
+            str(tmp_path / sample),
+            "--document",
+            twoup,
+            str(tmp_path / twoup),
+        ]
+    )
+    original = out.read_bytes()
+    with pytest.raises(SystemExit, match="원본 PDF 이름.*일치하지 않는다"):
+        main(
+            [
+                *args,
+                "--document",
+                twoup,
+                str(tmp_path / sample),
+                "--document",
+                sample,
+                str(tmp_path / twoup),
+            ]
+        )
+    assert out.read_bytes() == original
+
+
 def test_from_pipeline_rejects_pages_left_by_another_run(tmp_path: Path) -> None:
     pages = tmp_path / "pages"
     pages.mkdir()
     policy = Policy(density=5, preset="concept", seed=SEED)
     for name in ("korean.pdf", "sample.pdf"):
         pipeline_cli.run_pipeline(
-            (FIXTURES / name).read_bytes(), policy, pages, rule_only=True, dump_stages=True
+            (FIXTURES / name).read_bytes(),
+            policy,
+            pages,
+            source_name=name,
+            rule_only=True,
+            dump_stages=True,
         )
 
     out = tmp_path / "labels.csv"

@@ -205,6 +205,7 @@ class _PipelineSelection(BaseModel):
 class _PipelineRun(BaseModel):
     id: str = Field(pattern=r"^[0-9a-f]{32}$")
     page_count: int = Field(gt=0)
+    source_name: str | None = Field(default=None, min_length=1)
 
 
 class _PipelinePage(PageTokens):
@@ -231,6 +232,10 @@ def _load_pipeline_page(path: Path) -> tuple[_PipelinePage, PageCandidates, Poli
     ):
         raise ValueError(
             f"{stages_path}: 실행 정보가 없다. 최신 pipeline --dump-stages로 다시 실행한다"
+        )
+    if page.run.source_name is None:
+        raise ValueError(
+            f"{path}: 원본 PDF 이름이 없다. 최신 pipeline --dump-stages로 다시 실행한다"
         )
     if _PipelineRun.model_validate(stage["run"]) != page.run:
         raise ValueError(f"{path}: 페이지와 단계별 JSON의 실행 정보가 일치하지 않는다")
@@ -275,6 +280,11 @@ def _from_pipeline(
         run = pages[0].run
         if run is None or any(page.run != run for page in pages):
             raise ValueError(f"{directory}: 서로 다른 파이프라인 실행의 페이지가 섞여 있다")
+        if run.source_name != name:
+            raise ValueError(
+                f"{directory}: --document의 PDF 이름 {name!r}이 실행에 기록된 "
+                f"원본 PDF 이름 {run.source_name!r}과 일치하지 않는다"
+            )
         if len(pages) != run.page_count or {p.page.page_no for p in pages} != set(
             range(1, len(pages) + 1)
         ):
