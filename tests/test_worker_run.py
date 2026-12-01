@@ -267,3 +267,79 @@ def test_missing_gemini_key_still_finishes_with_rules(
         assert (blank_set.status, pages) == ("done", 3)
 
     _run(test)
+
+
+class GateLLM:
+    """재배달로 겹친 실행을 흉내 낸다. 첫 호출에서 reached를 알리고 gate가 열릴 때까지 기다린다.
+
+    분석 요청에는 preset을 답하고, 선택 요청은 형식 오류(규칙 기반으로 넘어감)나 error를 낸다.
+    """
+
+    def __init__(self, preset: str = "concept", error: type[Exception] | None = None) -> None:
+        self.preset = preset
+        self.error = error
+        self.reached = asyncio.Event()
+        self.gate = asyncio.Event()
+
+    async def __call__(self, prompt: str, schema: dict[str, Any], /, **kwargs: Any) -> Any:
+        kwargs["on_attempt"](LLMAttempt(1, "invalid", 1.0, 1, 1, "m"))
+        if not self.reached.is_set():
+            self.reached.set()
+            await self.gate.wait()
+        if "preset" in schema.get("properties", {}):
+            return {"doc_type": "기타", "preset": self.preset, "reason": "r"}
+        if self.error:
+            raise self.error("down")
+        raise LLMInvalidResponse("bad")
+
+
+def test_overlapping_run_keeps_first_saved_analysis(tmp_path: Path) -> None:
+    """늦게 분석을 끝낸 실행이 저장된 분석을 덮어써 쪽마다 방식이 섞이지 않는다(3절 7번)."""
+
+    async def test(sessions: Sessions) -> None:
+        storage = LocalStorage(tmp_path)
+        set_id = await _new_set(sessions, storage, preset="auto")
+        slow = GateLLM("vocab")
+        first = asyncio.create_task(run_set(set_id, sessions, storage, slow))
+        await slow.reached.wait()  # 첫 실행이 분석 중일 때 재배달된 실행이 끝까지 돈다
+        fast = GateLLM("number")
+        fast.gate.set()
+        await run_set(set_id, sessions, storage, fast)
+        slow.gate.set()
+        await first
+        blank_set, pages, _ = await _state(sessions, set_id)
+        assert (blank_set.status, pages) == ("done", 3)
+        assert blank_set.analysis is not None and blank_set.analysis["preset"] == "number"
+        assert blank_set.preset_applied == "number"
+
+    _run(test)
+
+
+def test_overlapping_last_run_does_not_reopen_finished_set(tmp_path: Path) -> None:
+    """다른 실행이 done으로 끝낸 세트를 겹쳐 돌던 마지막 실행이 partial로 덮어쓰지 않는다."""
+
+    async def test(sessions: Sessions) -> None:
+        storage = LocalStorage(tmp_path)
+        set_id = await _new_set(sessions, storage, run_count=2)
+        third = GateLLM()
+        first = asyncio.create_task(run_set(set_id, sessions, storage, third))  # run_count 3
+        await third.reached.wait()
+        last = GateLLM(error=LLMTransientError)
+        second = asyncio.create_task(run_set(set_id, sessions, storage, last))  # run_count 4
+        await last.reached.wait()
+        third.gate.set()
+        await first
+        finished = (await _state(sessions, set_id))[0].finished_at
+        last.gate.set()
+        await second  # 마지막 실행이라 던지지 않는다
+        blank_set, pages, _ = await _state(sessions, set_id)
+        assert (blank_set.status, pages, blank_set.finished_at) == ("done", 3, finished)
+
+    _run(test)
+
+
+def test_bad_set_id_is_dropped_without_retry() -> None:
+    import cloze.worker as worker
+
+    # 던지면 재시도 미들웨어가 같은 실패를 5번 더 돌린다. DB에 닿기 전에 끝난다.
+    asyncio.run(worker.process_set("not-a-uuid"))

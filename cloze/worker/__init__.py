@@ -47,12 +47,17 @@ async def process_set(set_id: str) -> None:
     from cloze.worker.run import run_set
 
     logger.info("세트 %s 받음", set_id)
+    try:
+        parsed = uuid.UUID(set_id)
+    except ValueError:  # 다시 해도 같다. 던지면 재시도 미들웨어가 5번 더 돌린다.
+        logger.error("세트 ID가 UUID가 아니다: %r", set_id)
+        return
     engine = make_engine(_settings)
     try:
         client = GeminiClient(_settings)  # 만들다 실패해도 엔진은 닫는다
         try:
             await run_set(
-                uuid.UUID(set_id),
+                parsed,
                 make_sessionmaker(engine),
                 LocalStorage(_settings.storage_dir),
                 client.ask_llm,
