@@ -241,7 +241,8 @@ async def _save_page(
     saved = await session.get(PageRow, (document_id, number, EXTRACT_VERSION))
     if saved is None:
         tokens = page.tokens.model_dump_json().encode()
-        await asyncio.to_thread(storage.put, image_key, encode_webp(page.image))
+        # 인코딩까지 스레드에서 한다. 인자로 넘기면 이벤트 루프에서 먼저 계산된다.
+        await asyncio.to_thread(lambda: storage.put(image_key, encode_webp(page.image)))
         await asyncio.to_thread(storage.put, tokens_key, tokens)
         info = page.tokens.page
         await session.execute(
