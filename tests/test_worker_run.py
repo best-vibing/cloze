@@ -249,3 +249,21 @@ def test_finished_deleted_and_unreadable_sets(tmp_path: Path) -> None:
         assert (blank_set.status, blank_set.error_code) == ("failed", "unreadable_pdf")
 
     _run(test)
+
+
+def test_missing_gemini_key_still_finishes_with_rules(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """키가 없으면 첫 요청이 영구 오류라 규칙 기반으로 끝까지 만든다(멈추지 않는다)."""
+    import cloze.worker as worker
+
+    settings = worker._settings.model_copy(update={"gemini_api_key": None, "storage_dir": tmp_path})
+    monkeypatch.setattr(worker, "_settings", settings)
+
+    async def test(sessions: Sessions) -> None:
+        set_id = await _new_set(sessions, LocalStorage(tmp_path))
+        await worker.process_set(str(set_id))
+        blank_set, pages, _ = await _state(sessions, set_id)
+        assert (blank_set.status, pages) == ("done", 3)
+
+    _run(test)

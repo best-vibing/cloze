@@ -13,6 +13,10 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Mapped, mapped_column
 
+# 외래 키가 가리키는 테이블을 메타데이터에 올린다. 없으면 이 모델만 import한 프로세스(워커)의
+# flush가 NoReferencedTableError로 실패한다.
+import cloze.infra.db.documents  # noqa: F401
+import cloze.infra.db.users  # noqa: F401
 from cloze.infra.db import Base
 
 # 계약 2절 status 표. 워커가 오타나 계약에 없는 이름을 쓰면 DB가 바로 막는다.
