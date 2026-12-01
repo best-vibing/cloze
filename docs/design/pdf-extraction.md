@@ -44,6 +44,28 @@
 |---|---|
 | 방향이 다른 글은 별도 줄로 묶이고, 읽는 순서는 글자가 많은 방향이 먼저(위치와 무관) | 현재 동작 |
 
+## 페이지 파이프라인 로컬 검증 (#46)
+
+`develop` 커밋 `1feedac`에서 실제 강의자료 세 개에 `pipeline --rule-only --dump-stages --density 5 --seed 0`을 실행했다. Gemini API 키를 사용하지 않았으며 Gemini API 호출은 없었다. 출력 39쪽의 페이지 JSON과 가림 WebP를 읽어 결과를 확인했다.
+
+| 자료 | 전체 쪽 | 규칙 기반 | 빈칸 없음 | 전체 가림 위치 | 구 가림 위치 |
+|---|---:|---:|---:|---:|---:|
+| `Lec1.pdf` 기준 공유판 (629,761바이트) | 10 | 10 | 0 | 120 | 0 |
+| `Lec2.pdf` 15쪽 판본 | 15 | 15 | 0 | 169 | 22 |
+| `Lec3.pdf` 14쪽 판본 | 14 | 12 | 2 | 149 | 7 |
+
+리뷰에서 언급된 13쪽짜리 `Lec1.pdf`는 별도 판본이다. 재현할 때는 표에 적은 쪽수와 파일 크기가 일치하는 10쪽 기준 공유판을 사용한다.
+
+개수는 `blanks`에 기록된 가림 위치 기준이며, 함께 가린 반복 위치도 포함한다.
+
+선택기나 품질 게이트가 바뀌면 같은 입력과 설정으로 다시 측정한다. 위 강의 PDF는 레포에 올리지 않으므로, 저장소의 합성 자료로 페이지 JSON과 가림 이미지를 재현할 수 있다.
+
+```text
+uv run --locked python -m cloze.cli pipeline tests/fixtures/sample.pdf --rule-only --dump-stages --density 5 --seed 0 --out out/pipeline-review
+```
+
+합성 자료는 세 쪽 모두 `rule`로 처리되며 1쪽에 가림 위치 6개가 있다. [1쪽 가림 WebP](pipeline-review-sample.webp)는 같은 명령의 `page_001.webp`다.
+
 ## 출처
 
 - pdfplumber 좌표 규약·글자 필드: https://github.com/jsvine/pdfplumber/blob/stable/README.md
