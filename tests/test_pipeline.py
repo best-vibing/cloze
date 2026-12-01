@@ -80,6 +80,20 @@ def test_analyze_prepared_pdf_without_live_api(name: str, expected_word: str) ->
     assert expected_word in call.args[0]
 
 
+def test_analyze_prepared_pdf_counts_the_prompt_before_generation() -> None:
+    pdf = (Path(__file__).parent / "fixtures" / "sample.pdf").read_bytes()
+    pages = pipeline.prepare(pdf)
+    count = AsyncMock(return_value=100)
+
+    async def ask(prompt: str, schema: dict[str, object]) -> dict[str, str]:
+        count.assert_awaited_once_with(prompt)
+        return {"doc_type": "강의 슬라이드", "preset": "concept", "reason": "테스트 응답"}
+
+    result = asyncio.run(pipeline.analyze_document(pages, ask, count_tokens=count))
+
+    assert result["source"] == "llm"
+
+
 def test_prepare_rejects_document_with_only_repeated_footer(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
