@@ -23,14 +23,12 @@ from cloze.core import pipeline
 from cloze.core.errors import LLMInvalidResponse, LLMTransientError
 from cloze.infra.db import make_engine, make_sessionmaker
 from cloze.infra.db.blank_sets import BlankSetRow
-from cloze.infra.db.blanks import BlankRow
 from cloze.infra.db.documents import DocumentRow
 from cloze.infra.db.llm_calls import LLMCallRow
 from cloze.infra.db.pages import BlankSetPageRow, PageRow
 from cloze.infra.db.users import UserRow
 from cloze.infra.gemini import LLMAttempt
 from cloze.infra.storage import LocalStorage, source_key
-from cloze.worker import run as worker_run
 from cloze.worker.run import run_set
 
 type Sessions = async_sessionmaker[AsyncSession]
@@ -146,9 +144,7 @@ def test_set_runs_to_done(tmp_path: Path) -> None:
     _run(test)
 
 
-def test_second_set_reuses_tokens_and_avoids_earlier_blanks(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_second_set_reuses_saved_tokens(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     async def test(sessions: Sessions) -> None:
         storage = LocalStorage(tmp_path)
         first = await _new_set(sessions, storage)
@@ -171,26 +167,9 @@ def test_second_set_reuses_tokens_and_avoids_earlier_blanks(
             raise AssertionError("L2: 저장된 토큰이 있으면 다시 추출하지 않는다")
 
         monkeypatch.setattr(pipeline, "extract_tokens", no_extract)
-        passed: list[dict[int, set[int]]] = []
-        original = pipeline.build
-
-        def build(*args: Any, **kwargs: Any) -> Any:
-            passed.append(kwargs["avoid_ids"])
-            return original(*args, **kwargs)
-
-        monkeypatch.setattr(worker_run, "build", build)
         await run_set(again.id, sessions, storage, FakeLLM())
         blank_set, pages, _ = await _state(sessions, again.id)
         assert (blank_set.status, pages) == ("done", 3)
-
-        # 먼저 만든 세트가 쓴 token id를 쪽별로 피할 목록에 넣는다(#54).
-        async with sessions() as session:
-            used: dict[int, set[int]] = {}
-            for page_no, token_ids in await session.execute(
-                select(BlankRow.page_no, BlankRow.token_ids).where(BlankRow.set_id == first)
-            ):
-                used.setdefault(page_no, set()).update(token_ids)
-        assert used and passed == [used]
 
     _run(test)
 

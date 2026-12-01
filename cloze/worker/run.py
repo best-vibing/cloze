@@ -24,7 +24,7 @@ from cloze.core.pipeline import analyze_document as analyze
 from cloze.core.redact import encode_webp
 from cloze.core.select.gemini import PROMPT_VERSION
 from cloze.infra.db.blank_sets import BlankSetRow
-from cloze.infra.db.blanks import BlankRow, save_page_blanks
+from cloze.infra.db.blanks import save_page_blanks
 from cloze.infra.db.documents import DocumentRow
 from cloze.infra.db.llm_calls import LLMCallRow
 from cloze.infra.db.pages import BlankSetPageRow, PageRow
@@ -161,8 +161,7 @@ async def _process(
         skip = set(done)
     policy = Policy(preset=blank_set.preset_requested, seed=blank_set.seed)  # type: ignore[arg-type]
     by_no = {page.tokens.page.page_no: page for page in pages}
-    avoid = await _avoid_ids(sessions, blank_set)
-    results = build(pages, policy, asker, skip_pages=skip, analysis=analysis, avoid_ids=avoid)
+    results = build(pages, policy, asker, skip_pages=skip, analysis=analysis, avoid_ids={})
     async for result in results:
         async with sessions() as session:
             # 재배달로 두 실행이 겹쳐도 같은 세트의 쪽 저장은 한 번에 하나씩 한다. merge(조회 후
@@ -209,28 +208,6 @@ async def _saved_tokens(
         ]
     except FileNotFoundError:
         return None
-
-
-async def _avoid_ids(sessions: Sessions, blank_set: BlankSetRow) -> dict[int, set[int]]:
-    """다시 만들기(#54): 같은 문서의 먼저 만든 세트가 쓴 token id를 쪽별로 모은다.
-
-    token id는 추출 버전 안에서만 같은 글자를 가리키므로 같은 버전의 세트만 본다.
-    나중에 만든 세트는 빼서, 재실행 사이에 다른 세트가 끝나도 피할 목록이 바뀌지 않게 한다.
-    """
-    async with sessions() as session:
-        rows = await session.execute(
-            select(BlankRow.page_no, BlankRow.token_ids)
-            .join(BlankSetRow, BlankSetRow.id == BlankRow.set_id)
-            .where(
-                BlankSetRow.document_id == blank_set.document_id,
-                BlankSetRow.extract_version == EXTRACT_VERSION,
-                BlankSetRow.created_at < blank_set.created_at,
-            )
-        )
-    avoid: dict[int, set[int]] = {}
-    for page_no, token_ids in rows:
-        avoid.setdefault(page_no, set()).update(token_ids)
-    return avoid
 
 
 async def _document_deleted(session: AsyncSession, document_id: uuid.UUID) -> bool:
