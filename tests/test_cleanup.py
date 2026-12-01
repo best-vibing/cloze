@@ -99,6 +99,8 @@ async def _document(
                 deleted_at=None if deleted is None else now - deleted,
             )
         )
+        # relationship이 없어 넣는 순서를 SQLAlchemy가 모른다. 문서를 먼저 넣는다.
+        await session.flush()
         session.add(
             PageRow(
                 document_id=doc_id,
