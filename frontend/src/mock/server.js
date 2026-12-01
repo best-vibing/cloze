@@ -6,6 +6,7 @@
 //   partial       queued → running → partial (2쪽 처리 실패)
 //   failed        queued → running → failed (unreadable_pdf). 같은 PDF로 다시 만들어도 같아 다시 만들기가 없다
 //   processing_failed queued → running → failed (processing_failed). 다시 만들기를 누를 수 있다
+//   no_blanks     queued → running → done이지만 모든 쪽에 빈칸이 없다(표지·목차만 있는 PDF). 쪽은 pages에 들어온다
 //   unauthorized  로그인 전 상태. 로그인 외 모든 요청이 401 unauthorized
 //   encrypted_pdf · too_many_pages · daily_limit_exceeded · too_many_running · service_limit_exceeded
 //                 업로드가 그 코드로 거절된다(계약 3절)
@@ -43,7 +44,8 @@ const UPLOAD_REJECTIONS = {
 // 시나리오 이름 → 끝난 세트의 실패 사유(계약 2절 error.code).
 const FAILURES = {
   failed: { code: "unreadable_pdf", message: "인식이 잘 안 됐어요, 다시 올려 주세요." },
-  processing_failed: { code: "processing_failed", message: "처리하다 문제가 생겼어요. 다시 만들어 주세요." },
+  // 문장은 서버 기본 문구(#127 blank_sets.FAILED_MESSAGES)와 같게 둔다.
+  processing_failed: { code: "processing_failed", message: "만들지 못했어요. 잠시 뒤 다시 만들어 주세요." },
 };
 
 // 정답은 이 안에만 둔다. 조회 응답(getBlankSet)에는 절대 넣지 않는다(D2).
@@ -191,6 +193,8 @@ function getBlankSet(_init, setId) {
   if (status === "done") body.pages = PAGES.map((p) => withImage(p, set));
   if (status === "partial") body.pages = PAGES.slice(0, 1).map((p) => withImage(p, set));
   if (status === "failed") body.error = FAILURES[scenario];
+  // 빈칸이 없는 쪽도 워커가 행을 남겨 pages에 들어온다(#146). 그 쪽은 blanks만 빈다.
+  if (scenario === "no_blanks") body.pages = body.pages.map((p) => ({ ...p, blanks: [] }));
   return reply(200, body);
 }
 
@@ -302,6 +306,7 @@ function statusOf(set) {
 }
 
 function shownBlankIds(set) {
+  if (scenario === "no_blanks") return [];
   const pages = statusOf(set) === "partial" ? PAGES.slice(0, 1) : PAGES;
   return pages.flatMap((p) => p.blanks.map((b) => b.blank_id));
 }

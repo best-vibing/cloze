@@ -228,10 +228,11 @@
   let askingRemake = $state(false); // 내지 않은 답이 있어 "그래도 새로 만들까요?"를 묻는 중
 
   // 실패 사유가 "글자를 읽지 못함"이면 같은 PDF로 다시 만들어도 같으니 버튼을 두지 않는다(계약 2절 error.code).
-  // 빈칸 없이 done으로 끝난 세트도 같다. 일부 쪽이 실패한 partial과 처리 실패(processing_failed)는 다시 해 볼 만하다.
+  // 빈칸 없이 done으로 끝난 세트도 같다. 빈칸이 없는 쪽도 pages에 들어오므로(워커가 쪽마다 행을 남김)
+  // 쪽 수가 아니라 빈칸 수로 본다. 일부 쪽이 실패한 partial과 처리 실패(processing_failed)는 다시 해 볼 만하다.
   const remakeWorth = $derived(
     !!blankSet?.document_id &&
-      (blankSet.error ? blankSet.error.code !== "unreadable_pdf" : pages.length > 0 || blankSet.status === "partial"),
+      (blankSet.error ? blankSet.error.code !== "unreadable_pdf" : blankCount > 0 || blankSet.status === "partial"),
   );
   // 제출하지 않은 입력은 다시 만들면(새 세트 화면으로 가면) 사라진다.
   const unsent = $derived(!attempt && blankIds.some((id) => (values[id] ?? "").trim()));
@@ -275,9 +276,10 @@
       {#if blankSet.preset_reason}<p>{blankSet.preset_reason}</p>{/if}
       {#if blankSet.error}<p class="problem">{blankSet.error.message}</p>{/if}
       {#if finished && !blankSet.error}
-        <!-- progress는 처리를 시도한 쪽, pages는 풀 수 있는 쪽이라 partial이면 둘이 다르다(계약 2절). -->
-        {#if pages.length === 0}
-          <p>풀 수 있는 쪽이 없어요. 다른 PDF로 다시 올려 주세요.</p>
+        <!-- progress는 처리를 시도한 쪽, pages는 그릴 수 있는 쪽이라 partial이면 둘이 다르다(계약 2절).
+             빈칸이 없는 쪽(표지 등)도 pages에 들어오므로, 풀 것이 있는지는 빈칸 수로 본다. -->
+        {#if blankCount === 0}
+          <p>빈칸으로 낼 말을 찾지 못했어요. 다른 PDF로 다시 올려 주세요.</p>
         {:else if blankSet.status === "partial"}
           <p>
             {blankSet.progress.total}쪽 중 {pages.length}쪽만 만들었어요. 빈칸 {blankCount}개를 받았어요.
@@ -288,8 +290,8 @@
         {#if attempts.length}<AttemptHistory {attempts} />{/if}
       {/if}
     </section>
-    <!-- 풀 쪽이 없으면 아래 막대가 없으니, 다시 만들기를 여기에 둔다(실패한 세트도 다시 만들 수 있다, #118). -->
-    {#if finished && !pages.length && remakeWorth}
+    <!-- 풀 빈칸이 없으면 아래 막대가 없으니, 다시 만들기를 여기에 둔다(실패한 세트도 다시 만들 수 있다, #118). -->
+    {#if finished && !blankCount && remakeWorth}
       <p class="problem" role="alert">{actionProblem}</p>
       <button type="button" class="primary" disabled={busy !== ""} onclick={() => remake(true)}>
         {busy === "remake" ? "새로 만드는 중…" : "다시 만들기"}
@@ -300,7 +302,8 @@
   {/if}
 </main>
 
-{#if pages.length}
+<!-- 빈칸이 하나도 없으면 쪽 그림과 제출 막대를 그리지 않는다. 풀 것이 없는데 "제출"이 보이면 헷갈린다. -->
+{#if blankCount}
   <div class="pages">
     {#each pages as page (page.page_no)}
       <BlankPage
