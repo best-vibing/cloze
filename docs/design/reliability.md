@@ -10,9 +10,9 @@
 | 워커가 처리 중 죽음(배포, 메모리 초과) | RedisStreamBroker의 ack·재배달 | ack가 없으면 `idle_timeout` 후 다른 워커가 넘겨받아 재실행 [확인] |
 | Gemini 5xx·408·타임아웃·네트워크 | `infra/gemini` | 대기 시간을 점점 늘리며(지수 백오프 + 무작위 지연) 같은 호출을 재시도. 최초 포함 최대 3회 [가설] |
 | Gemini 429 분당 한도(RPM·TPM), 또는 어느 한도인지 모름 | `infra/gemini` | 응답의 `RetryInfo.retryDelay`만큼(없으면 지수 백오프) 기다린 뒤 재시도. 횟수와 대기 합계 상한은 [`Settings.gemini_rate_limit_*`](../../cloze/config.py). 끝내 실패하면 분당 한도는 `LLMTransientError`, 모르는 한도는 하루 한도로 보고 `LLMQuotaExhausted` [확인, 무료 등급 실측] |
-| Gemini 429 하루 한도(RPD) | `infra/gemini` → 파이프라인 | `QuotaFailure.quotaId`에 `PerDay`가 있으면 재시도하지 않고 `LLMQuotaExhausted`(`LLMPermanentError`의 하위 타입). 아래 영구 오류 줄과 같이 처리한다. 하루 한도 전용 처리(다음 세트도 바로 규칙 기반, 사용자 안내)는 [#120](https://github.com/best-vibing/cloze/issues/120) 다음 단계 [가설: 하루 한도 응답은 아직 실측하지 못함] |
+| Gemini 429 하루 한도(RPD) | `infra/gemini` → 파이프라인 | `QuotaFailure.quotaId`에 `PerDay`가 있으면 재시도하지 않고 `LLMQuotaExhausted`(`LLMPermanentError`의 하위 타입)로 올린다([`infra/gemini`](../../cloze/infra/gemini.py)). 파이프라인은 아래 영구 오류 줄과 같이 처리한다([`core/pipeline`](../../cloze/core/pipeline.py), 회귀 테스트 [`test_pipeline.py`](../../tests/test_pipeline.py)). 하루 한도는 프로젝트·모델마다 세고 태평양 시간 자정에 초기화된다(출처의 Rate limits). 다음 세트도 바로 규칙 기반으로 보내는 처리와 사용자 안내는 아직 없다([#120](https://github.com/best-vibing/cloze/issues/120) 후속) [가설: 하루 한도 응답은 아직 실측하지 못함] |
 | 위 재시도가 모두 실패, 네트워크 끊김 | `SimpleRetryMiddleware` | `LLMTransientError` 같은 일시적 오류 예외를 던지면 같은 인자로 작업을 다시 보냄. `retry_on_error=True` 라벨이 붙은 작업에만 적용 [확인]. 몇 번까지 다시 할지는 1.1의 `run_count`가 정한다. 재실행 시 끝난 페이지는 건너뛴다(3절 5번) |
-| 인증 실패·설정 오류·없는 모델 | 파이프라인 내부 | `LLMPermanentError`. 그 세트의 남은 페이지는 규칙 기반 선택기로 만들고(분석이면 기본 방식) 운영 경보를 즉시 보낸다. 다시 해도 같으므로 재시도하지 않는다. "LLM 장애로 서비스가 멈추지 않는다"는 원칙을 따른다 |
+| 인증 실패·설정 오류·없는 모델 | 파이프라인 내부 | `LLMPermanentError`. 그 세트의 남은 페이지는 규칙 기반 선택기로 만든다(분석이면 기본 방식). 운영 경보 수단은 아직 없어서, Gemini를 그만 부르기로 한 쪽에서 세트마다 로그를 한 번 남긴다(하루 한도는 WARNING, 그 밖은 ERROR. [`core/pipeline`](../../cloze/core/pipeline.py)). 자료 분석 단계의 실패는 로그 없이 기본 방식으로 넘어간다. 다시 해도 같으므로 재시도하지 않는다. "LLM 장애로 서비스가 멈추지 않는다"는 원칙을 따른다 |
 | Gemini 응답이 검증 실패, 응답 불량(`LLMInvalidResponse`) | 파이프라인 내부 | 오류를 붙여 1회 재시도 → 규칙 기반 폴백. **예외를 던지지 않는다**(던지면 미들웨어가 작업 전체를 다시 돌린다) |
 | OCR 인식 실패, 잘못된 파일 | 파이프라인 내부 | 상태 `failed` + 사유 기록. 재시도할 의미가 없으므로 예외를 던지지 않음 |
 | 자료 분석 실패 | 파이프라인 내부 | 기본 방식으로 진행하고 사유 기록([선택·품질 게이트](selection-and-quality-gate.md) 1절). 예외를 던지지 않음 |
@@ -132,3 +132,4 @@ Stream 방식은 "최소 한 번 실행"이므로 같은 작업이 두 번 돌 �
 - Taskiq 미들웨어(SimpleRetryMiddleware): https://taskiq-python.github.io/available-components/middlewares.html
 - RedisStreamBroker 파라미터(`idle_timeout` 기본값, `XAUTOCLAIM`): https://github.com/taskiq-python/taskiq-redis/blob/master/taskiq_redis/redis_broker.py
 - RedisStreamBroker 장시간 작업 재배달 이슈: https://github.com/taskiq-python/taskiq-redis/issues/101
+- Gemini 요청 한도(한도 종류, 프로젝트 단위, 하루 한도 초기화 시각): https://ai.google.dev/gemini-api/docs/rate-limits

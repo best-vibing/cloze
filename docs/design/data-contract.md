@@ -66,9 +66,9 @@ Gemini 선택기는 선택적 키워드 `seed`와 `temperature`를 함께 넘긴
 | 오류 | 언제 | `pipeline`의 처리 | 작업 결과 |
 |---|---|---|---|
 | `LLMTransientError` | 5xx·408·타임아웃이 infra 재시도(3회) 뒤에도 계속되거나, 분당 한도 429가 대기 상한까지 계속됨([신뢰성 설계](reliability.md) 1·2절) | 잡지 않고 올려 보낸다 | 작업 재실행(끝난 페이지는 건너뜀) |
-| `LLMQuotaExhausted` (`LLMPermanentError`의 하위 타입) | 하루 한도 429, 또는 어느 한도인지 모르는 429가 대기 상한까지 계속됨 | `LLMPermanentError`와 같다. 하루 한도만 따로 다루는 처리는 [#120](https://github.com/best-vibing/cloze/issues/120) 다음 단계 | 계속 진행. 운영 경보를 즉시 보낸다 |
+| `LLMQuotaExhausted` (`LLMPermanentError`의 하위 타입) | 하루 한도 429, 또는 어느 한도인지 모르는 429가 대기 상한까지 계속됨 | `LLMPermanentError`와 같다. 하루 한도만 따로 다루는 처리(다음 세트, 사용자 안내)는 아직 없다([#120](https://github.com/best-vibing/cloze/issues/120) 후속) | 계속 진행. WARNING 로그 |
 | `LLMInvalidResponse` | 응답을 파싱할 수 없거나 스키마와 다름 | 검증 실패로 취급: 사유를 붙여 1회 재시도 → 규칙 기반 | 계속 진행 |
-| `LLMPermanentError` | 인증 실패, 설정 오류, 없는 모델 | 그 세트의 남은 페이지는 LLM을 부르지 않고 규칙 기반으로 만든다. 분석이면 기본 방식 | 계속 진행. 운영 경보를 즉시 보낸다 |
+| `LLMPermanentError` | 인증 실패, 설정 오류, 없는 모델 | 그 세트의 남은 페이지는 LLM을 부르지 않고 규칙 기반으로 만든다. 분석이면 기본 방식 | 계속 진행. ERROR 로그(경보 수단은 아직 없음, [신뢰성 설계](reliability.md) 1절) |
 
 #### 생성 시도 기록 (선택)
 
