@@ -105,7 +105,7 @@ async def upload(
     key = str(idempotency_key)
 
     # 중복 요청이면 검사·저장 없이 기존 세트를 돌려준다. 작업도 다시 등록하지 않는다:
-    # 멈춘 세트의 재등록은 정리 작업 한 곳에서만 한다(신뢰성 설계 1.1).
+    # 멈춘 세트의 재등록은 정리 작업 한 곳에서만 한다(신뢰성 설계 1.1, #30: v1에는 없다).
     existing = await find_by_idempotency_key(db, user.id, key)
     if existing is not None:
         return _accepted(existing, request_hash)
