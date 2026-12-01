@@ -154,15 +154,19 @@ def select_rule(
 
 type Unit = list[Token]
 
+# 본문 단어에 넣지 않는 제외 이유.
+_NOT_BODY = frozenset({"noncontent", "header_footer", "footer_phrase"})
+
 
 def _body_words(page: PageTokens, candidates: PageCandidates, stats: DocStats) -> set[str]:
     """같은 쪽에서 제목급보다 작은 글자로 쓴 단어. 후보가 아닌 토큰도 넣는다.
-    학생이 칸을 보며 함께 읽는 글이기 때문이다. 표지 등 비학습 영역은 뺀다."""
-    noncontent = {item.id for item in candidates.excluded if item.reason == "noncontent"}
+    학생이 칸을 보며 함께 읽는 글이기 때문이다. 표지 등 비학습 영역과 머리글·바닥글은 뺀다.
+    바닥글에 반복되는 과목명은 칸을 떠올릴 근거가 되는 설명이 아니기 때문이다."""
+    outside = {item.id for item in candidates.excluded if item.reason in _NOT_BODY}
     return {
         word_key(token.text)
         for token in page.tokens
-        if token.id not in noncontent and not heading_sized(token, stats)
+        if token.id not in outside and not heading_sized(token, stats)
     }
 
 

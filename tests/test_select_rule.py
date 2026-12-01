@@ -4,7 +4,15 @@ import pytest
 
 from cloze.core.extract import extract_tokens
 from cloze.core.filter import filter_candidates
-from cloze.core.models import PageCandidates, PageInfo, PageTokens, Policy, Selection, Token
+from cloze.core.models import (
+    Excluded,
+    PageCandidates,
+    PageInfo,
+    PageTokens,
+    Policy,
+    Selection,
+    Token,
+)
 from cloze.core.phrase import MAX_PHRASE_TOKENS
 from cloze.core.redact import PAD_RATIO, blank_bbox
 from cloze.core.select.rule import build_doc_stats, select_rule, target_count
@@ -140,6 +148,24 @@ def test_title_only_word_rarely_becomes_a_blank() -> None:
     tokens = _titled_page([_token(0, "Backend", size=24.0)], ["Momentum"], filler=18)
     tokens[1] = tokens[1].model_copy(update={"fontname": "Helvetica-Bold"})
     assert _select(tokens, density=5.0) == [1]
+
+
+@pytest.mark.parametrize("reason", ["header_footer", "footer_phrase"])
+def test_footer_occurrence_does_not_count_as_body(reason: str) -> None:
+    # 과목명처럼 바닥글에 반복되는 단어는 칸을 떠올릴 근거가 아니므로 본문 단어로 세지 않는다.
+    tokens = _titled_page([_token(0, "Backend", size=24.0)], ["Momentum"], filler=18)
+    tokens[1] = tokens[1].model_copy(update={"fontname": "Helvetica-Bold"})
+    footer = _token(len(tokens), "Backend", line_id=20, size=8.0)
+    tokens.append(footer)
+    page = PageTokens(page=PageInfo(page_no=1, width_pt=600, height_pt=800), tokens=tokens)
+    candidates = PageCandidates(
+        page_no=1,
+        candidate_ids=[t.id for t in tokens if t.id != footer.id],
+        excluded=[Excluded(id=footer.id, reason=reason)],
+    )
+    stats = build_doc_stats([page], [candidates])
+    selection = select_rule(page, candidates, Policy(seed=1, density=5.0), set(), stats)
+    assert _ids(selection) == [1]
 
 
 def test_body_occurrence_of_title_word_stays_a_blank() -> None:
