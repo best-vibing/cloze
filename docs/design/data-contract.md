@@ -293,4 +293,4 @@ users 1─N documents 1─N blank_sets 1─N blanks
 | `blank_set_pages` | (set_id, page_no), image_key(가린 이미지, 고유), selection_source, quality | 가린 이미지는 세트마다 다르다. 이 행이 있으면 그 페이지는 처리가 끝난 것(재실행 시 건너뜀). 실패한 쪽은 행이 없다: 세트 조회의 `pages`는 이 행만 본다. 키 형식은 [`storage.redacted_key`](../../cloze/infra/storage.py) |
 | `blanks` | id(= `blank_id`), set_id, page_no, 순서, token_ids, bbox, type, hint, style, **answer(서버 전용)**, variants, answer_group | `token_ids`는 다시 만들기에서 "이미 쓴 단어"를 알려 주는 데 쓴다 |
 | `attempts` | id, set_id, user_id, submitted_at, answers, results, score, after_reveal, revealed_at | `after_reveal`: 같은 세트에서 정답을 본 뒤의 시도인지. 처음 풀이와 복습을 나눠 꺼내기 위한 필드 |
-| `llm_calls` | id, set_id, page_no(분석이면 없음), kind(`analyze`/`select`), 시도 번호, model, 결과(`ok`/`invalid`/`transient`/`permanent`/`quota`), latency_ms, 입력·출력 토큰 수, created_at | 서비스 전체 비용 상한 집계, 운영 지표(지연·비용·실패율)의 원자료 |
+| `llm_calls` | id, set_id, page_no(분석이면 없음), kind(`analyze`/`select`), 시도 번호, model, 결과(`ok`/`invalid`/`transient`/`permanent`/`quota`), latency_ms, 입력·출력 토큰 수, created_at | 서비스 전체 비용 상한 집계, 운영 지표(지연·비용·실패율)의 원자료. 정리 작업이 세트를 지우면 `set_id`만 비우고 행은 남긴다(지우면 문서 삭제로 하루 상한이 풀린다, #30) |

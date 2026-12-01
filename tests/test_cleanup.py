@@ -1,0 +1,236 @@
+"""정리 작업(#30). 파일 훑기는 DB 없이, 나머지는 DB가 필요하다(로컬에 없으면 건너뜀)."""
+
+import asyncio
+import os
+import uuid
+from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+from sqlalchemy import func, select, update
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from cloze.config import load_settings
+from cloze.infra.db import make_engine, make_sessionmaker
+from cloze.infra.db.blank_sets import BlankSetRow
+from cloze.infra.db.blanks import BlankRow
+from cloze.infra.db.documents import DocumentRow
+from cloze.infra.db.llm_calls import LLMCallRow
+from cloze.infra.db.pages import BlankSetPageRow, PageRow
+from cloze.infra.db.users import UserRow
+from cloze.infra.storage import LocalStorage, page_keys, redacted_key, source_key
+from cloze.worker.cleanup import GRACE, cleanup, orphan_paths
+
+type Sessions = async_sessionmaker[AsyncSession]
+OLD = 3 * 3600.0  # 유예(1시간)보다 오래된 파일의 나이(초)
+
+
+def _age(path: Path, seconds: float, now: float) -> None:
+    for p in [path, *path.rglob("*")]:
+        os.utime(p, (now - seconds, now - seconds))
+
+
+def test_orphan_paths_keeps_known_and_recent(tmp_path: Path) -> None:
+    now = 1_000_000_000.0
+    known_doc, known_set = uuid.uuid4(), uuid.uuid4()
+    storage = LocalStorage(tmp_path)
+    old_orphan, new_orphan, gone_set = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    storage.put(source_key(known_doc), b"pdf")
+    storage.put(redacted_key(known_doc, known_set, 1), b"img")
+    storage.put(redacted_key(known_doc, gone_set, 1), b"img")
+    storage.put(f"documents/{known_doc}/pages/v1/.1.json.abcd.tmp", b"half")
+    storage.put(source_key(old_orphan), b"pdf")
+    storage.put(source_key(new_orphan), b"pdf")
+    _age(tmp_path / "documents", OLD, now)
+    _age(tmp_path / "documents" / str(new_orphan), 60, now)  # 막 저장한 파일
+
+    found = orphan_paths(tmp_path, {known_doc}, {known_set}, now - GRACE.total_seconds())
+
+    docs = tmp_path / "documents"
+    assert set(found) == {
+        docs / str(old_orphan),
+        docs / str(known_doc) / "blank_sets" / str(gone_set),
+        docs / str(known_doc) / "pages" / "v1" / ".1.json.abcd.tmp",
+    }
+    assert orphan_paths(tmp_path / "empty", set(), set(), now) == []
+
+
+def _run(test: Callable[[Sessions], Awaitable[None]]) -> None:
+    async def main() -> None:
+        engine = make_engine(load_settings())
+        try:
+            await test(make_sessionmaker(engine))
+        finally:
+            await engine.dispose()
+
+    try:
+        asyncio.run(main(), loop_factory=asyncio.SelectorEventLoop)
+    except OperationalError:
+        if os.environ.get("CI"):
+            raise
+        pytest.skip("로컬 DB가 없다: docker compose up -d postgres")
+
+
+async def _document(
+    sessions: Sessions, storage: LocalStorage, *, deleted: timedelta | None, sets: list[str]
+) -> tuple[uuid.UUID, list[uuid.UUID]]:
+    """문서 하나와 sets 상태의 세트들. 세트마다 쪽·빈칸·LLM 기록·파일을 하나씩 붙인다."""
+    now = datetime.now(UTC)
+    async with sessions() as session:
+        user = UserRow(login_id=f"test-{uuid.uuid4().hex[:8]}", password_hash="x", display_name="t")
+        session.add(user)
+        await session.flush()
+        doc_id = uuid.uuid4()
+        storage.put(source_key(doc_id), b"pdf")
+        image_key, tokens_key = page_keys(doc_id, 1, 1)
+        storage.put(image_key, b"img")
+        session.add(
+            DocumentRow(
+                id=doc_id,
+                owner_id=user.id,
+                sha256=uuid.uuid4().hex,
+                filename="t.pdf",
+                page_count=1,
+                size_bytes=3,
+                source_key=source_key(doc_id),
+                created_at=now - 2 * GRACE,
+                deleted_at=None if deleted is None else now - deleted,
+            )
+        )
+        session.add(
+            PageRow(
+                document_id=doc_id,
+                page_no=1,
+                extract_version=1,
+                width_pt=1,
+                height_pt=1,
+                source="text",
+                image_key=image_key,
+                tokens_key=tokens_key,
+            )
+        )
+        set_ids = []
+        for status in sets:
+            blank_set = BlankSetRow(
+                document_id=doc_id,
+                requested_by=user.id,
+                idempotency_key=uuid.uuid4().hex,
+                request_hash="h",
+                preset_requested="concept",
+                seed=1,
+                progress_total=1,
+                status=status,
+            )
+            session.add(blank_set)
+            await session.flush()
+            set_ids.append(blank_set.id)
+            redacted = redacted_key(doc_id, blank_set.id, 1)
+            storage.put(redacted, b"img")
+            session.add(
+                BlankSetPageRow(
+                    set_id=blank_set.id, page_no=1, image_key=redacted, selection_source="rule"
+                )
+            )
+            session.add(
+                BlankRow(
+                    set_id=blank_set.id,
+                    page_no=1,
+                    order=1,
+                    token_ids=[0],
+                    bbox=[0, 0, 1, 1],
+                    type="term",
+                    style={},
+                    answer="a",
+                    variants=[],
+                )
+            )
+            session.add(
+                LLMCallRow(
+                    set_id=blank_set.id,
+                    kind="select",
+                    attempt=1,
+                    model="m",
+                    outcome="ok",
+                    latency_ms=1.0,
+                )
+            )
+        await session.commit()
+    return doc_id, set_ids
+
+
+async def _count(sessions: Sessions, *where: object) -> int:
+    async with sessions() as session:
+        return await session.scalar(select(func.count()).where(*where)) or 0  # type: ignore[arg-type]
+
+
+def test_cleanup_purges_deleted_and_setless_documents(tmp_path: Path) -> None:
+    async def test(sessions: Sessions) -> None:
+        storage = LocalStorage(tmp_path)
+        deleted, deleted_sets = await _document(sessions, storage, deleted=2 * GRACE, sets=["done"])
+        just_deleted, _ = await _document(sessions, storage, deleted=timedelta(minutes=5), sets=[])
+        setless, _ = await _document(sessions, storage, deleted=None, sets=[])
+        alive, alive_sets = await _document(sessions, storage, deleted=None, sets=["done"])
+
+        enqueued: list[uuid.UUID] = []
+
+        async def no_enqueue(set_id: uuid.UUID) -> None:
+            enqueued.append(set_id)  # 다른 테스트가 남긴 세트일 수 있어 여기 것만 본다
+
+        counts = await cleanup(sessions, storage, no_enqueue, datetime.now(UTC))
+        assert counts["documents"] >= 2  # 다른 테스트가 남긴 오래된 문서도 지울 수 있다
+
+        for gone in (deleted, setless):
+            assert await _count(sessions, DocumentRow.id == gone) == 0
+            assert await _count(sessions, PageRow.document_id == gone) == 0
+            assert not (tmp_path / "documents" / str(gone)).exists()
+        assert await _count(sessions, BlankSetRow.id.in_(deleted_sets)) == 0
+        assert await _count(sessions, BlankRow.set_id.in_(deleted_sets)) == 0
+        assert await _count(sessions, BlankSetPageRow.set_id.in_(deleted_sets)) == 0
+        # 비용 기록은 남고 세트 연결만 비운다(하루 비용 상한이 풀리지 않게).
+        assert await _count(sessions, LLMCallRow.set_id.is_(None)) >= 1
+
+        for kept in (just_deleted, alive):
+            assert await _count(sessions, DocumentRow.id == kept) == 1
+            assert (tmp_path / "documents" / str(kept) / "source.pdf").exists()
+        assert await _count(sessions, LLMCallRow.set_id.in_(alive_sets)) == 1
+
+        assert not set(enqueued) & {*deleted_sets, *alive_sets}
+        again = await cleanup(sessions, storage, no_enqueue, datetime.now(UTC))
+        assert (again["documents"], again["orphans"]) == (0, 0)  # 두 번 돌아도 같다
+
+    _run(test)
+
+
+def test_cleanup_requeues_only_stuck_sets(tmp_path: Path) -> None:
+    async def test(sessions: Sessions) -> None:
+        storage = LocalStorage(tmp_path)
+        _, (stuck, fresh, done) = await _document(
+            sessions, storage, deleted=None, sets=["running", "queued", "done"]
+        )
+        long_ago = datetime.now(UTC) - timedelta(hours=1)
+        async with sessions() as session:
+            await session.execute(
+                update(BlankSetRow)
+                .where(BlankSetRow.id.in_([stuck, done]))
+                .values(updated_at=long_ago)
+            )
+            await session.commit()
+
+        enqueued: list[uuid.UUID] = []
+
+        async def enqueue(set_id: uuid.UUID) -> None:
+            enqueued.append(set_id)
+
+        await cleanup(sessions, storage, enqueue, datetime.now(UTC))
+        assert stuck in enqueued and fresh not in enqueued and done not in enqueued
+
+        async def broken(_: uuid.UUID) -> None:
+            raise ConnectionError("redis down")
+
+        # Redis가 죽어도 정리 작업은 끝까지 돈다.
+        counts = await cleanup(sessions, storage, broken, datetime.now(UTC))
+        assert counts["requeued"] == 0
+
+    _run(test)

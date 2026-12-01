@@ -1,9 +1,15 @@
-"""Taskiq 브로커와 작업. 실행: uv run taskiq worker cloze.worker:broker --max-async-tasks 1"""
+"""Taskiq 브로커와 작업.
+
+워커: uv run taskiq worker cloze.worker:broker --max-async-tasks 1
+스케줄러(반드시 한 개, ADR-011): uv run taskiq scheduler cloze.worker:scheduler
+"""
 
 import logging
 import uuid
+from datetime import UTC, datetime
 
-from taskiq import SimpleRetryMiddleware
+from taskiq import SimpleRetryMiddleware, TaskiqScheduler
+from taskiq.schedule_sources import LabelScheduleSource
 from taskiq_redis import RedisStreamBroker
 
 from cloze.config import load_settings
@@ -59,3 +65,25 @@ async def process_set(set_id: str) -> None:
     finally:
         await engine.dispose()
     logger.info("세트 %s 끝", set_id)
+
+
+# 스케줄러는 쪽지만 넣고 실행은 워커가 한다. 매시 정각(ADR-011, 주기 [가설]).
+# 재시도하지 않는다: 실패해도 다음 실행이 DB 전체를 다시 훑는다.
+@broker.task(task_name="cleanup", schedule=[{"cron": "0 * * * *"}])
+async def cleanup() -> None:
+    from cloze.infra.db import make_engine, make_sessionmaker
+    from cloze.infra.storage import LocalStorage
+    from cloze.worker.cleanup import cleanup as run_cleanup
+
+    async def enqueue(set_id: uuid.UUID) -> None:
+        await process_set.kiq(str(set_id))
+
+    engine = make_engine(_settings)
+    try:
+        storage = LocalStorage(_settings.storage_dir)
+        await run_cleanup(make_sessionmaker(engine), storage, enqueue, datetime.now(UTC))
+    finally:
+        await engine.dispose()
+
+
+scheduler = TaskiqScheduler(broker, sources=[LabelScheduleSource(broker)])

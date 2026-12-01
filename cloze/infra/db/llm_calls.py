@@ -18,8 +18,11 @@ class LLMCallRow(Base):
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
     # 세트 삭제 때의 외래 키 검사와 하루 상한 집계(created_at)가 순차 스캔이 되지 않게
-    # 인덱스를 둔다.
-    set_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("blank_sets.id"), index=True)
+    # 인덱스를 둔다. 정리 작업(#30)이 세트를 지우면 set_id만 비운다: 기록까지 지우면
+    # 문서를 지우는 것만으로 서비스 전체 하루 비용 상한(오늘 기록 수)이 풀린다.
+    set_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("blank_sets.id", ondelete="SET NULL"), index=True
+    )
     page_no: Mapped[int | None]  # 분석 호출은 쪽이 없다
     kind: Mapped[str] = mapped_column(Text)  # analyze / select
     attempt: Mapped[int]  # ask_llm 한 번 안의 시도 번호

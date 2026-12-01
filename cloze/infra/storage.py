@@ -6,6 +6,7 @@
 
 import os
 import secrets
+import shutil
 import uuid
 from pathlib import Path
 
@@ -60,3 +61,9 @@ class LocalStorage:
         끼어들 수 있다. 빈 폴더 정리는 정리 작업(#30)이 맡는다.
         """
         self._path(key).unlink(missing_ok=True)
+
+    def delete_tree(self, key: str) -> None:
+        """폴더째 지운다(정리 작업 #30). 없어도 오류가 아니다."""
+        path = self._path(key)
+        if path.exists():
+            shutil.rmtree(path)
