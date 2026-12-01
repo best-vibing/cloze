@@ -160,7 +160,7 @@ async def remake(
     if existing is not None:
         return {"blank_set_id": (await _accepted(db, existing, request_hash))["blank_set_id"]}
 
-    # 새 seed만 정한다. 이전 세트에서 쓴 칸을 피하는 것은 워커가 한다(#52).
+    # 새 seed만 정한다. 이전 세트에서 쓴 칸을 피하는 것은 v1에 없다(#54 조정, 후속 이슈).
     new = BlankSetRow(
         document_id=document.id,
         requested_by=user.id,
