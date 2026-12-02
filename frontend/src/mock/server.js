@@ -14,6 +14,8 @@
 //   lost_response 업로드를 서버는 받았는데 응답이 끊긴다(키마다 처음 한 번). 같은 키로 다시 보내면 같은 세트가 온다
 //   gateway_timeout 업로드를 서버는 받았는데 프록시가 본문 없는 504를 준다(키마다 처음 한 번). 다시 보내면 같은 세트
 //   image_expired 끝난 세트를 처음 조회했을 때 받은 이미지 주소가 열리지 않는다(만료). 다시 조회하면 새 주소가 열린다
+//   image_expired_logout image_expired와 같지만, 새 주소를 받으러 다시 조회할 때 로그인이 풀려 401 unauthorized.
+//                 다시 로그인하면 그 뒤로는 된다(이미지 재조회가 401로 막혔다가 로그인 뒤 이어지는지 본다)
 //   image_missing 이미지 주소가 늘 열리지 않는다. 화면은 한 번 다시 조회한 뒤 쪽마다 오류를 보인다
 //   attempt_lost  세트마다 첫 답안 제출과 시도마다 첫 정답 공개가, 서버는 처리했는데 응답이 끊긴다. 다시 누르면 된다
 //   session_expired 풀이 화면까지는 되고, 첫 답안 제출이나 정답 공개 때 로그인이 풀려 401 unauthorized.
@@ -183,6 +185,11 @@ function remakeBlankSet(init, documentId) {
 function getBlankSet(_init, setId) {
   const set = state.sets.get(setId);
   if (!set) return notFound();
+  // 끝난 세트를 한 번 받은 뒤의 조회(= 이미지 재조회)에서 로그인을 푼다.
+  if (scenario === "image_expired_logout" && set.finishedPolls >= 1) {
+    const expired = sessionExpired();
+    if (expired) return expired;
+  }
   set.polls += 1;
   const status = statusOf(set);
   const total = PAGES.length;
@@ -279,10 +286,11 @@ function blank(blankId, order, bbox, hint) {
 
 /**
  * 조회할 때마다 새 서명이 붙는 것을 흉내 내, 주소 끝에 몇 번째 조회인지 붙인다(#로 붙여 그림에는 영향이 없다).
- * image_expired는 끝난 뒤 첫 조회의 주소만, image_missing은 모든 주소를 열리지 않게 만든다.
+ * image_expired·image_expired_logout은 끝난 뒤 첫 조회의 주소만, image_missing은 모든 주소를 열리지 않게 만든다.
  */
 function withImage(p, set) {
-  const broken = scenario === "image_missing" || (scenario === "image_expired" && set.finishedPolls === 1);
+  const expiring = ["image_expired", "image_expired_logout"].includes(scenario);
+  const broken = scenario === "image_missing" || (expiring && set.finishedPolls === 1);
   const url = broken ? BROKEN_IMAGE : p.image_url;
   return { ...p, image_url: `${url}#poll-${set.polls}` };
 }
@@ -377,9 +385,9 @@ function notFound() {
   return error(404, "not_found", "찾을 수 없어요.");
 }
 
-/** session_expired 시나리오: 처음 한 번만 로그인을 풀고 401을 준다. 다시 로그인하면 그 뒤 요청은 통과한다. */
+/** session_expired·image_expired_logout 시나리오: 처음 한 번만 로그인을 풀고 401을 준다. 다시 로그인하면 그 뒤 요청은 통과한다. */
 function sessionExpired() {
-  if (scenario !== "session_expired" || state.expired) return null;
+  if (!["session_expired", "image_expired_logout"].includes(scenario) || state.expired) return null;
   state.expired = true;
   state.loggedIn = false;
   return error(401, "unauthorized", "로그인이 필요해요.");

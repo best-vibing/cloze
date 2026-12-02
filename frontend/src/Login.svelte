@@ -1,7 +1,7 @@
 <script>
   // 로그인 창(#35). 가입 화면은 없다. 계정은 팀이 CLI로 만든다(계약 2절 계정 관리).
   // App이 지금 화면 위에 띄우므로, 로그인하면 쓰던 화면(입력한 답 포함)으로 그대로 돌아간다.
-  import { onMount } from "svelte";
+  import { onMount, tick } from "svelte";
   import { ApiError, login } from "./api.js";
 
   let loginId = $state("");
@@ -18,11 +18,21 @@
   async function submit(event) {
     event.preventDefault();
     if (busy) return;
+    // 아이디 앞뒤에 실수로 들어간 공백만 뗀다. 비밀번호는 공백도 글자라 그대로 보낸다.
+    // 공백만 넣으면 required는 통과하지만 뗀 뒤 빈 아이디가 되므로, 서버에 보내지 않고 여기서 알린다.
+    const id = loginId.trim();
+    if (!id) {
+      // 같은 문구를 다시 넣으면 DOM이 바뀌지 않아 낭독되지 않으므로, 한 번 비운 뒤 넣는다.
+      problem = "";
+      await tick();
+      problem = "아이디를 입력해 주세요.";
+      first.focus();
+      return;
+    }
     busy = true;
     problem = "";
     try {
-      // 아이디 앞뒤에 실수로 들어간 공백만 뗀다. 비밀번호는 공백도 글자라 그대로 보낸다.
-      await login(loginId.trim(), password);
+      await login(id, password);
       password = "";
     } catch (e) {
       // invalid_credentials·too_many_login_attempts는 서버 문장을 쓴다. 아이디가 없는지 비밀번호가 틀렸는지는
