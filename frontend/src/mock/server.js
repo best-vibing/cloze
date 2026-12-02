@@ -20,6 +20,7 @@
 //   attempt_lost  세트마다 첫 답안 제출과 시도마다 첫 정답 공개가, 서버는 처리했는데 응답이 끊긴다. 다시 누르면 된다
 //   session_expired 풀이 화면까지는 되고, 첫 답안 제출이나 정답 공개 때 로그인이 풀려 401 unauthorized.
 //                 다시 로그인하면 그 뒤로는 된다
+//   llm_quota · llm_unavailable  done이지만 AI를 그만 부르고 규칙으로 고른 쪽이 있다(fallback_reason, #148)
 // 처리 중(queued·running)인 세트에 답안을 내면 어느 시나리오든 409 not_ready다.
 // 확장자가 .pdf가 아니면 415 not_pdf, 20MB를 넘으면 413 file_too_large는 시나리오와 상관없이 낸다.
 // 같은 PDF를 다시 올렸을 때 기존 document_id를 돌려주는 것(계약 2절 POST /documents)은 흉내 내지 않는다.
@@ -51,6 +52,9 @@ const FAILURES = {
   // 문장은 서버 기본 문구(#127 blank_sets.FAILED_MESSAGES)와 같게 둔다.
   processing_failed: { code: "processing_failed", message: "만들지 못했어요. 잠시 뒤 다시 만들어 주세요." },
 };
+
+// 시나리오 이름이 곧 fallback_reason 코드다.
+const FALLBACK_SCENARIOS = new Set(["llm_quota", "llm_unavailable"]);
 
 // 정답은 이 안에만 둔다. 조회 응답(getBlankSet)에는 절대 넣지 않는다(D2).
 const ANSWERS = new Map([
@@ -199,6 +203,8 @@ function getBlankSet(_init, setId) {
     preset_requested: set.preset_requested,
     preset_applied: status === "queued" ? null : set.preset_applied,
     preset_reason: status === "queued" ? null : "강의 슬라이드로 보여 개념 용어 방식을 골랐어요",
+    // 모든 상태에 들어간다. 처리하다 AI를 그만 부르면 그때부터 값이 생긴다(계약 2절).
+    fallback_reason: status !== "queued" && FALLBACK_SCENARIOS.has(scenario) ? scenario : null,
     pages: [],
   };
   if (status === "done" || status === "partial") set.finishedPolls += 1;
