@@ -21,6 +21,8 @@ from cloze.infra.db import Base
 
 # 계약 2절 status 표. 워커가 오타나 계약에 없는 이름을 쓰면 DB가 바로 막는다.
 STATUSES = ("queued", "running", "done", "partial", "failed")
+# Gemini를 그만 부른 이유(#148). cloze/core/pipeline.py의 FallbackReason과 같은 값이다.
+FALLBACK_REASONS = ("llm_quota", "llm_unavailable")
 
 
 class BlankSetRow(Base):
@@ -36,6 +38,7 @@ class BlankSetRow(Base):
         # 문서별 세트 조회와, 문서를 지울 때의 외래 키 검사가 순차 스캔이 되지 않게 한다.
         Index("ix_blank_sets_document_id", "document_id"),
         CheckConstraint(f"status IN {STATUSES}", name="status"),
+        CheckConstraint(f"fallback_reason IN {FALLBACK_REASONS}", name="fallback_reason"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
@@ -59,6 +62,8 @@ class BlankSetRow(Base):
     run_count: Mapped[int] = mapped_column(default=0, server_default="0")
     error_code: Mapped[str | None] = mapped_column(Text)
     error_message: Mapped[str | None] = mapped_column(Text)
+    # 규칙 기반 선택으로 넘어간 이유. 워커가 처음 정한 값을 바꾸지 않는다(재실행 포함).
+    fallback_reason: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     # 진행할 때마다 갱신. 정리 작업이 멈춘 세트를 찾는 기준이다(ADR-011).
     # now()는 트랜잭션 시작 시각이라, 여러 쪽을 한 트랜잭션에서 처리하면 값이 멈춰 보인다.

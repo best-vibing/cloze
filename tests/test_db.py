@@ -8,10 +8,12 @@ import pkgutil
 from pathlib import Path
 
 import pytest
+from alembic import command
 from alembic.config import Config
 from alembic.script import ScriptDirectory
-from sqlalchemy import text
+from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.exc import OperationalError
+from sqlalchemy.pool import NullPool
 
 import cloze.infra.db
 from cloze.config import load_settings
@@ -19,6 +21,8 @@ from cloze.infra.db import Base, make_engine, make_sessionmaker
 
 ALEMBIC_INI = Path(__file__).parents[1] / "alembic.ini"
 ALEMBIC_ENV = Path(cloze.infra.db.__file__).parent / "migrations" / "env.py"
+# blank_sets.fallback_reason(#148) 바로 앞 리비전.
+FALLBACK_REASON_DOWN = "7b2e5c1a9d40"
 
 
 def test_migrations_have_single_head() -> None:
@@ -68,3 +72,32 @@ def test_session_reaches_db() -> None:
             raise
         pytest.skip("로컬 DB가 없다: docker compose up -d postgres")
     assert result == 1
+
+
+def _fallback_reason_column(url: str) -> bool:
+    engine = create_engine(url, poolclass=NullPool)
+    try:
+        with engine.connect() as connection:
+            columns = inspect(connection).get_columns("blank_sets")
+    finally:
+        engine.dispose()
+    return any(column["name"] == "fallback_reason" for column in columns)
+
+
+def test_fallback_reason_migration_downgrades_and_upgrades() -> None:
+    # #148: 마지막 마이그레이션을 되돌렸다가 다시 올린다. 끝나면 DB는 다시 head다.
+    url = load_settings().database_url.get_secret_value()
+    config = Config(str(ALEMBIC_INI))
+    try:
+        command.upgrade(config, "head")
+    except OperationalError:
+        if os.environ.get("CI"):
+            raise
+        pytest.skip("로컬 DB가 없다: docker compose up -d postgres")
+    assert _fallback_reason_column(url)
+    command.downgrade(config, FALLBACK_REASON_DOWN)
+    try:
+        assert not _fallback_reason_column(url)
+    finally:
+        command.upgrade(config, "head")
+    assert _fallback_reason_column(url)
