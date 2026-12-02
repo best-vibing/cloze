@@ -17,7 +17,7 @@ from cloze.infra.db import make_engine, make_sessionmaker
 from cloze.infra.db.blank_sets import BlankSetRow
 from cloze.infra.db.documents import DocumentRow
 from cloze.infra.db.users import UserRow
-from cloze.worker.requeue import requeue
+from cloze.worker.requeue import RequeueFailed, _main, requeue
 
 type Sessions = async_sessionmaker[AsyncSession]
 
@@ -119,3 +119,30 @@ def test_set_ids_skip_finished_sets() -> None:
 def test_requeue_needs_a_target() -> None:
     with pytest.raises(ValueError):
         asyncio.run(requeue(None, None))  # type: ignore[arg-type]
+
+
+def test_enqueue_failure_reports_sets_left() -> None:
+    """등록이 중간에 실패하면 선점만 되고 큐에 못 들어간 세트를 알려 준다(숨겨지지 않게)."""
+
+    async def test(sessions: Sessions) -> None:
+        ids = await _sets(sessions, ("running", 60), ("running", 60), ("running", 60))
+        enqueued: list[uuid.UUID] = []
+
+        async def flaky(set_id: uuid.UUID) -> None:
+            if enqueued:
+                raise ConnectionError("redis down")
+            enqueued.append(set_id)
+
+        with pytest.raises(RequeueFailed) as failed:
+            await requeue(sessions, flaky, set_ids=ids)
+        assert failed.value.done == enqueued and len(failed.value.left) == 2
+        assert set(failed.value.done) | set(failed.value.left) == set(ids)
+
+    _run(test)
+
+
+@pytest.mark.parametrize("minutes", ["0", "-5"])
+def test_older_than_must_be_positive(minutes: str) -> None:
+    # 0 이하면 지금 처리 중인 세트까지 전부 다시 등록한다. DB에 닿기 전에 막는다.
+    with pytest.raises(SystemExit):
+        asyncio.run(_main(["--older-than", minutes]))
