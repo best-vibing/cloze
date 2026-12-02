@@ -33,9 +33,12 @@ class PreparedPage:
     has_text: bool
 
 
-def prepare(pdf: bytes) -> list[PreparedPage]:
-    """Extract text and images, leaving low-text pages available for rendering."""
-    pages = extract_tokens(pdf)
+def prepare(pdf: bytes, saved: list[PageTokens] | None = None) -> list[PreparedPage]:
+    """Extract text and images, leaving low-text pages available for rendering.
+
+    saved: 같은 추출 버전으로 저장해 둔 토큰(L2). 있으면 추출을 건너뛰고 이미지만 렌더링한다.
+    """
+    pages = saved if saved is not None else extract_tokens(pdf)
     candidates = filter_candidates(pages, Policy(seed=0))
     readable = [
         _has_readable_text(page, options) for page, options in zip(pages, candidates, strict=True)
