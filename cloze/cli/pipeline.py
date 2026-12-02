@@ -4,6 +4,7 @@ import asyncio
 import json
 from collections.abc import Callable
 from dataclasses import asdict
+from hashlib import sha256
 from pathlib import Path
 from typing import Literal
 from uuid import uuid4
@@ -77,6 +78,7 @@ def _write_result(
     if run is not None:
         stages = {
             "run": run,
+            "webp_sha256": sha256(result.image_webp).hexdigest(),
             "policy": policy.model_dump(mode="json"),
             "extract": result.tokens.model_dump(mode="json"),
             "filter": result.candidates.model_dump(mode="json"),

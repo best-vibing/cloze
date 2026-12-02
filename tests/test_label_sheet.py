@@ -116,46 +116,23 @@ def test_from_pipeline_keeps_gemini_phrase_and_page_sources(
 
 def test_from_pipeline_rejects_swapped_source_names(tmp_path: Path) -> None:
     sample, twoup = PDFS
-    for name in PDFS:
-        cli_main(
-            [
-                "pipeline",
-                str(FIXTURES / name),
-                "--out",
-                str(tmp_path / name),
-                "--rule-only",
-                "--dump-stages",
-                "--density",
-                "5",
-            ]
-        )
+    sample_dir, twoup_dir = (str(tmp_path / name) for name in PDFS)
+    options = ["--rule-only", "--dump-stages", "--density", "5"]
+    for name, directory in zip(PDFS, (sample_dir, twoup_dir), strict=True):
+        cli_main(["pipeline", str(FIXTURES / name), "--out", directory, *options])
 
     out = tmp_path / "labels.csv"
     args = ["from-pipeline", "--out", str(out), "--force"]
-    main(
-        [
-            *args,
-            "--document",
-            sample,
-            str(tmp_path / sample),
-            "--document",
-            twoup,
-            str(tmp_path / twoup),
-        ]
-    )
+    main([*args, "--document", sample, sample_dir, "--document", twoup, twoup_dir])
     original = out.read_bytes()
     with pytest.raises(SystemExit, match="원본 PDF 이름.*일치하지 않는다"):
-        main(
-            [
-                *args,
-                "--document",
-                twoup,
-                str(tmp_path / sample),
-                "--document",
-                sample,
-                str(tmp_path / twoup),
-            ]
-        )
+        main([*args, "--document", twoup, sample_dir, "--document", sample, twoup_dir])
+    assert out.read_bytes() == original
+
+    first = tmp_path / sample / "page_001.webp"
+    first.write_bytes((tmp_path / twoup / "page_001.webp").read_bytes())
+    with pytest.raises(SystemExit, match="가림 이미지.*일치하지 않는다"):
+        main([*args, "--document", sample, sample_dir])
     assert out.read_bytes() == original
 
 

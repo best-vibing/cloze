@@ -18,6 +18,7 @@ import statistics
 import sys
 from collections import Counter
 from collections.abc import Sequence
+from hashlib import sha256
 from io import StringIO
 from pathlib import Path
 
@@ -228,21 +229,22 @@ def _load_pipeline_page(path: Path) -> tuple[_PipelinePage, PageCandidates, Poli
         not isinstance(stage, dict)
         or "policy" not in stage
         or page.run is None
+        or page.run.source_name is None
         or "run" not in stage
+        or "webp_sha256" not in stage
     ):
         raise ValueError(
             f"{stages_path}: 실행 정보가 없다. 최신 pipeline --dump-stages로 다시 실행한다"
-        )
-    if page.run.source_name is None:
-        raise ValueError(
-            f"{path}: 원본 PDF 이름이 없다. 최신 pipeline --dump-stages로 다시 실행한다"
         )
     if _PipelineRun.model_validate(stage["run"]) != page.run:
         raise ValueError(f"{path}: 페이지와 단계별 JSON의 실행 정보가 일치하지 않는다")
     policy = Policy.model_validate(stage["policy"])
     candidates = PageCandidates.model_validate(stage.get("filter"))
-    if candidates.page_no != page.page.page_no or not path.with_suffix(".webp").is_file():
+    image = path.with_suffix(".webp")
+    if candidates.page_no != page.page.page_no or not image.is_file():
         raise ValueError(f"{path}: 같은 쪽의 필터 결과와 가림 이미지가 필요하다")
+    if sha256(image.read_bytes()).hexdigest() != stage["webp_sha256"]:
+        raise ValueError(f"{path}: 가림 이미지가 단계별 JSON의 이미지와 일치하지 않는다")
     token_ids = {token.id for token in page.tokens}
     if any(not token_ids.issuperset(blank.token_ids) for blank in page.blanks):
         raise ValueError(f"{path}: 빈칸에 없는 토큰 ID가 있다")
