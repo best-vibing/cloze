@@ -151,6 +151,14 @@ def test_final_end_excludes_only_lower_slide() -> None:
     [
         ([(0.27, 16, "Orientation and"), (0.293, 16, "Overview")], "Example Lecturer", True, True),
         ([(0.27, 16, "Orientation overview")], "Example Lecturer", False, True),
+        ([(0.27, 16, "Orientation and"), (0.293, 16, "Overview")], "Example Lecturer", False, True),
+        ([(0.27, 16, "Overview"), (0.293, 16, "Key Terms")], "Example Lecturer", False, False),
+        (
+            [(0.27, 9, "Gradient Descent"), (0.293, 9, "Backpropagation")],
+            "Example Lecturer",
+            False,
+            False,
+        ),
         ([(0.27, 16, "Overview"), (0.293, 16, "Key Terms")], "Example Lecturer", True, False),
         ([(0.27, 16, "Orientation and"), (0.293, 9, "Overview")], "Example Lecturer", True, False),
         ([(0.27, 17, "Orientation and"), (0.293, 17, "Overview")], "Example Lecturer", True, False),

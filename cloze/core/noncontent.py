@@ -97,15 +97,22 @@ def _is_cover(lines: list[Line], height: float, metadata: set[int], *, mixed: bo
         and _size(heading) >= 0.042 * region_height
         and _short_label(heading)
         and all(token.id in metadata for line in (heading, lines[-1]) for token in line)
-        and _short_label(lines[-1])
-        and _size(lines[-1]) <= 0.90 * _size(heading)
-        and all(
-            _short_label(line) and 0.78 * _size(heading) <= _size(line) <= 0.90 * _size(heading)
-            for line in lines[1:-1]
-        )
-        and (all(_centered(line) for line in lines) or _wrapped_subtitle(lines))
     ):
-        return True
+        confirmed = (
+            _short_label(lines[-1])
+            and _size(lines[-1]) <= 0.90 * _size(heading)
+            and all(
+                _short_label(line) and 0.78 * _size(heading) <= _size(line) <= 0.90 * _size(heading)
+                for line in lines[1:-1]
+            )
+            and (
+                all(_centered(line) for line in lines)
+                if len(lines) == 3
+                else _wrapped_subtitle(lines)
+            )
+        )
+        if confirmed or len(lines) == 4:
+            return confirmed
     details = [line for line in lines if line is not heading]
     return (
         _size(heading) >= 0.042 * region_height
@@ -118,13 +125,11 @@ def _is_cover(lines: list[Line], height: float, metadata: set[int], *, mixed: bo
 
 
 def _wrapped_subtitle(lines: list[Line]) -> bool:
-    """Allow a left-aligned subtitle only when two lines read as one short label."""
-    if len(lines) != 4:
-        return False
+    """Require two visually adjacent lines that read as one short label."""
     upper, lower = lines[1:3]
     left = [min(token.bbox[0] for token in line) for line in lines]
     return (
-        max(left) - min(left) <= 0.015
+        (all(_centered(line) for line in lines) or max(left) - min(left) <= 0.015)
         and _text(upper).split()[-1] in {"and", "or", "및", "또는", "&"}
         and 0 <= _top(lower) - _bottom(upper) <= 0.015
         and math.isclose(_size(upper), _size(lower), rel_tol=0.02)
