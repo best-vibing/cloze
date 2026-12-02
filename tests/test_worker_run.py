@@ -15,6 +15,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pypdfium2 as pdfium
 import pytest
+from redis.asyncio import Redis
+from redis.exceptions import RedisError
 from sqlalchemy import func, select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -28,6 +30,7 @@ from cloze.infra.db.llm_calls import LLMCallRow
 from cloze.infra.db.pages import BlankSetPageRow, PageRow
 from cloze.infra.db.users import UserRow
 from cloze.infra.gemini import GeminiClient, LLMAttempt, MemoryQuotaFlagStore
+from cloze.infra.quota_flags import RedisQuotaFlagStore
 from cloze.infra.storage import LocalStorage, source_key
 from cloze.worker.run import run_set
 
@@ -437,5 +440,95 @@ def test_rerun_keeps_first_fallback_reason(tmp_path: Path) -> None:
         blank_set, pages, _ = await _state(sessions, set_id)
         assert (blank_set.status, pages, blank_set.run_count) == ("done", 3, 2)
         assert blank_set.fallback_reason == "llm_unavailable"
+
+    _run(test)
+
+
+# --- 워커의 Redis 한도 플래그(#148) ---
+
+
+class FlaggedStore:
+    """하루 한도 플래그가 서 있는 저장소. 워커가 닫았는지 기록한다."""
+
+    def __init__(self) -> None:
+        self.closed = False
+
+    async def get_until(self, key: str) -> datetime | None:
+        return FAR_FUTURE
+
+    async def set_until(self, key: str, until: datetime) -> None:
+        raise AssertionError("플래그가 서 있으면 Gemini를 부르지 않으니 다시 세울 일이 없다")
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+def _worker_settings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, **values: Any) -> Settings:
+    import cloze.worker as worker
+
+    # 키를 지워 둔다. 플래그를 보지 못하면 전송 대신 영구 오류(llm_unavailable)로 끝나 구별된다.
+    update = {"gemini_api_key": None, "storage_dir": tmp_path, **values}
+    settings = worker._settings.model_copy(update=update)
+    monkeypatch.setattr(worker, "_settings", settings)
+    return settings
+
+
+def test_worker_passes_redis_flag_store_to_gemini(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import cloze.worker as worker
+
+    settings = _worker_settings(monkeypatch, tmp_path)
+    store = FlaggedStore()
+    urls: list[str] = []
+
+    def from_url(url: str, **kwargs: Any) -> FlaggedStore:
+        urls.append(url)
+        return store
+
+    monkeypatch.setattr(RedisQuotaFlagStore, "from_url", from_url)
+
+    async def test(sessions: Sessions) -> None:
+        set_id = await _new_set(sessions, LocalStorage(tmp_path))
+        await worker.process_set(str(set_id))
+        blank_set, pages, calls = await _state(sessions, set_id)
+        assert (blank_set.status, pages, blank_set.fallback_reason) == ("done", 3, "llm_quota")
+        assert calls == []
+        assert urls == [settings.redis_url]
+        assert store.closed
+
+    _run(test)
+
+
+def test_flag_in_redis_stops_gemini_for_next_set(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """앞 세트(다른 클라이언트)가 Redis에 세운 하루 한도 플래그를 다음 세트의 워커가 본다."""
+    import cloze.worker as worker
+
+    model = f"test-{uuid.uuid4().hex}"
+    settings = _worker_settings(monkeypatch, tmp_path, gemini_model=model)
+
+    async def test(sessions: Sessions) -> None:
+        redis = Redis.from_url(settings.redis_url, socket_connect_timeout=2)
+        try:
+            await redis.ping()
+        except (RedisError, OSError):
+            await redis.aclose()
+            if os.environ.get("CI"):
+                raise
+            pytest.skip("로컬 Redis가 없다: docker compose up -d redis")
+        writer = RedisQuotaFlagStore(redis)
+        try:
+            await writer.set_until(model, FAR_FUTURE)
+            set_id = await _new_set(sessions, LocalStorage(tmp_path))
+            await worker.process_set(str(set_id))
+            blank_set, pages, calls = await _state(sessions, set_id)
+            assert (blank_set.status, pages) == ("done", 3)
+            assert blank_set.fallback_reason == "llm_quota"
+            assert calls == []  # Gemini 호출 0회
+        finally:
+            await redis.delete(RedisQuotaFlagStore.key(model))
+            await writer.aclose()
 
     _run(test)
