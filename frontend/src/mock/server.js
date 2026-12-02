@@ -4,7 +4,9 @@
 // 주소 뒤에 ?scenario=이름 을 붙여 흐름을 고른다.
 //   (없음)        queued → running → done
 //   partial       queued → running → partial (2쪽 처리 실패)
-//   failed        queued → running → failed (unreadable_pdf)
+//   failed        queued → running → failed (unreadable_pdf). 같은 PDF로 다시 만들어도 같아 다시 만들기가 없다
+//   processing_failed queued → running → failed (processing_failed). 다시 만들기를 누를 수 있다
+//   no_blanks     queued → running → done이지만 모든 쪽에 빈칸이 없다(표지·목차만 있는 PDF). 쪽은 pages에 들어온다
 //   unauthorized  로그인 전 상태. 로그인 외 모든 요청이 401 unauthorized
 //   encrypted_pdf · too_many_pages · daily_limit_exceeded · too_many_running · service_limit_exceeded
 //                 업로드가 그 코드로 거절된다(계약 3절)
@@ -14,6 +16,7 @@
 //   image_missing 이미지 주소가 늘 열리지 않는다. 화면은 한 번 다시 조회한 뒤 쪽마다 오류를 보인다
 //   attempt_lost  세트마다 첫 답안 제출과 시도마다 첫 정답 공개가, 서버는 처리했는데 응답이 끊긴다. 다시 누르면 된다
 //   session_expired 풀이 화면까지는 되고, 답안 제출과 정답 공개만 401 unauthorized(로그인이 풀린 경우)
+//   llm_quota · llm_unavailable  done이지만 AI를 그만 부르고 규칙으로 고른 쪽이 있다(fallback_reason, #148)
 // 처리 중(queued·running)인 세트에 답안을 내면 어느 시나리오든 409 not_ready다.
 // 확장자가 .pdf가 아니면 415 not_pdf, 20MB를 넘으면 413 file_too_large는 시나리오와 상관없이 낸다.
 // 같은 PDF를 다시 올렸을 때 기존 document_id를 돌려주는 것(계약 2절 POST /documents)은 흉내 내지 않는다.
@@ -38,6 +41,16 @@ const UPLOAD_REJECTIONS = {
   too_many_running: [429, "진행 중인 작업이 너무 많아요."],
   service_limit_exceeded: [503, "오늘은 더 만들 수 없어요."],
 };
+
+// 시나리오 이름 → 끝난 세트의 실패 사유(계약 2절 error.code).
+const FAILURES = {
+  failed: { code: "unreadable_pdf", message: "인식이 잘 안 됐어요, 다시 올려 주세요." },
+  // 문장은 서버 기본 문구(#127 blank_sets.FAILED_MESSAGES)와 같게 둔다.
+  processing_failed: { code: "processing_failed", message: "만들지 못했어요. 잠시 뒤 다시 만들어 주세요." },
+};
+
+// 시나리오 이름이 곧 fallback_reason 코드다.
+const FALLBACK_SCENARIOS = new Set(["llm_quota", "llm_unavailable"]);
 
 // 정답은 이 안에만 둔다. 조회 응답(getBlankSet)에는 절대 넣지 않는다(D2).
 const ANSWERS = new Map([
@@ -171,20 +184,23 @@ function getBlankSet(_init, setId) {
   const total = PAGES.length;
   const body = {
     blank_set_id: setId,
+    document_id: set.document_id, // 다시 만들기에 쓴다(#118)
     status,
     progress: { done: { queued: 0, running: 1 }[status] ?? total, total },
     preset_requested: set.preset_requested,
     preset_applied: status === "queued" ? null : set.preset_applied,
     preset_reason: status === "queued" ? null : "강의 슬라이드로 보여 개념 용어 방식을 골랐어요",
+    // 모든 상태에 들어간다. 처리하다 AI를 그만 부르면 그때부터 값이 생긴다(계약 2절).
+    fallback_reason: status !== "queued" && FALLBACK_SCENARIOS.has(scenario) ? scenario : null,
     pages: [],
   };
   if (status === "done" || status === "partial") set.finishedPolls += 1;
   // partial에서 실패한 쪽은 pages에 넣지 않는다(계약 2절 GET /blank-sets/{id}, #93).
   if (status === "done") body.pages = PAGES.map((p) => withImage(p, set));
   if (status === "partial") body.pages = PAGES.slice(0, 1).map((p) => withImage(p, set));
-  if (status === "failed") {
-    body.error = { code: "unreadable_pdf", message: "인식이 잘 안 됐어요, 다시 올려 주세요." };
-  }
+  if (status === "failed") body.error = FAILURES[scenario];
+  // 빈칸이 없는 쪽도 워커가 행을 남겨 pages에 들어온다(#146). 그 쪽은 blanks만 빈다.
+  if (scenario === "no_blanks") body.pages = body.pages.map((p) => ({ ...p, blanks: [] }));
   return reply(200, body);
 }
 
@@ -291,10 +307,12 @@ function newSet(documentId, preset) {
 function statusOf(set) {
   if (set.polls <= 1) return "queued";
   if (set.polls <= POLLS_UNTIL_FINISHED) return "running";
-  return ["partial", "failed"].includes(scenario) ? scenario : "done";
+  if (scenario === "partial") return "partial";
+  return scenario in FAILURES ? "failed" : "done";
 }
 
 function shownBlankIds(set) {
+  if (scenario === "no_blanks") return [];
   const pages = statusOf(set) === "partial" ? PAGES.slice(0, 1) : PAGES;
   return pages.flatMap((p) => p.blanks.map((b) => b.blank_id));
 }

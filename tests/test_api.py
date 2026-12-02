@@ -3,7 +3,7 @@ from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from pydantic import BaseModel
+from pydantic import BaseModel, SecretStr
 
 from cloze.api.app import create_app
 from cloze.api.errors import STATUS, ApiError
@@ -18,7 +18,14 @@ class Body(BaseModel):
 
 
 def make_app(static_dir: Path) -> FastAPI:
-    app = create_app(Settings(public_origin=ORIGIN, static_dir=static_dir))
+    app = create_app(
+        Settings(
+            public_origin=ORIGIN,
+            static_dir=static_dir,
+            session_secret=SecretStr("t" * 32),
+            image_signing_key=SecretStr("i" * 32),
+        )
+    )
 
     @app.get("/boom")
     async def boom() -> None:
@@ -33,6 +40,12 @@ def make_app(static_dir: Path) -> FastAPI:
 
 def client(tmp_path: Path) -> TestClient:
     return TestClient(make_app(tmp_path / "no-frontend"))
+
+
+def test_health(tmp_path: Path) -> None:
+    res = client(tmp_path).get("/health")
+    assert res.status_code == 200
+    assert res.json() == {"status": "ok"}
 
 
 def test_unknown_path_is_not_found_shape(tmp_path: Path) -> None:

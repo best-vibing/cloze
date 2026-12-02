@@ -1,6 +1,11 @@
-"""Taskiq 브로커와 작업. 실행: uv run taskiq worker cloze.worker:broker --max-async-tasks 1"""
+"""Taskiq 브로커와 작업.
+
+실행: uv run taskiq worker cloze.worker:broker --workers 1 --max-async-tasks 1
+--workers를 빼면 taskiq 기본값 2개가 뜬다(신뢰성 설계 5절의 워커 수와 Gemini 동시 상한이 어긋남).
+"""
 
 import logging
+import uuid
 
 from taskiq import SimpleRetryMiddleware
 from taskiq_redis import RedisStreamBroker
@@ -34,6 +39,32 @@ broker = RedisStreamBroker(
 # 워커가 모르는 작업으로 ack되어 사라진다(재배달 실험에서 확인).
 @broker.task(task_name="process_set", timeout=_settings.task_timeout_s, retry_on_error=True)
 async def process_set(set_id: str) -> None:
-    # 세트 ID는 UUID 문자열이다(ADR-006). 빈 작업. 실제 파이프라인은 #52에서 넣는다.
+    # 세트 ID는 UUID 문자열이다(ADR-006). 연결·클라이언트는 작업마다 만들고 닫는다.
+    # 프로세스당 작업이 하나씩이라(--max-async-tasks 1) 만드는 비용보다 단순함이 낫다.
+    from cloze.infra.db import make_engine, make_sessionmaker
+    from cloze.infra.gemini import GeminiClient
+    from cloze.infra.storage import LocalStorage
+    from cloze.worker.run import run_set
+
     logger.info("세트 %s 받음", set_id)
+    try:
+        parsed = uuid.UUID(set_id)
+    except ValueError:  # 다시 해도 같다. 던지면 재시도 미들웨어가 5번 더 돌린다.
+        logger.error("세트 ID가 UUID가 아니다: %r", set_id)
+        return
+    engine = make_engine(_settings)
+    try:
+        client = GeminiClient(_settings)  # 만들다 실패해도 엔진은 닫는다
+        try:
+            await run_set(
+                parsed,
+                make_sessionmaker(engine),
+                LocalStorage(_settings.storage_dir),
+                client.ask_llm,
+                model=_settings.gemini_model,
+            )
+        finally:
+            await client.aclose()
+    finally:
+        await engine.dispose()
     logger.info("세트 %s 끝", set_id)

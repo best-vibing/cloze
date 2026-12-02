@@ -49,15 +49,32 @@ Python 버전과 라이브러리 버전은 팀 전체가 같게 쓴다. `uv`가 
 
 PR을 올리면 CI(`.github/workflows/ci.yml`)가 위 다섯 가지를 실행한다. 모두 통과해야 머지한다. 의존성을 추가할 때는 `uv add <패키지>`로 넣어 `uv.lock`도 함께 커밋한다.
 
+### API 키 없이 시연 결과 재현
+
+같은 커밋과 `uv.lock`에서 같은 PDF를 두 번 처리하고, 페이지 JSON과 가림 WebP가 바이트 단위로 같은지 확인한다. 아래 PowerShell 예시에서 `$pdf`는 레포 밖에 보관한 시연 자료 경로다. 출력 디렉터리는 비어 있는 경로를 사용한다.
+
+```powershell
+uv run --locked python -m cloze.cli pipeline $pdf --rule-only --dump-stages --seed 0 --density 5 --out out/demo-a
+uv run --locked python -m cloze.cli pipeline $pdf --rule-only --dump-stages --seed 0 --density 5 --out out/demo-b
+$first = Get-ChildItem out/demo-a -File | Select-Object Name, @{Name='SHA256';Expression={(Get-FileHash -LiteralPath $_.FullName).Hash}}
+$second = Get-ChildItem out/demo-b -File | Select-Object Name, @{Name='SHA256';Expression={(Get-FileHash -LiteralPath $_.FullName).Hash}}
+Compare-Object $first $second -Property Name,SHA256
+```
+
+비교 결과가 비어 있으면 모든 결과 파일이 같다. 결과 JSON의 `selection.source`는 처리 경로를 보여 주고, `selection.attempts`는 Gemini 선택 시도 횟수를 보여 준다. 가림이 있는 학습 페이지와 표지처럼 빈칸이 없는 페이지를 하나씩 보여 준다. 이 절차는 PDF 처리와 이미지 재현을 확인한다. 발표 기기에서의 업로드·워커·채점 리허설은 [시연 기기 점검](https://github.com/best-vibing/cloze/issues/83)과 [발표 리허설](https://github.com/best-vibing/cloze/issues/61)을 따른다.
+
 ### API 서버
 
 ```
-uv run uvicorn --factory cloze.api.app:create_app --reload   # http://localhost:8000/docs 에서 API 문서
+uv run uvicorn --factory cloze.api.app:create_app --loop asyncio:SelectorEventLoop --reload
+# http://localhost:8000/docs 에서 API 문서
+uv run python -m cloze.cli.accounts create-user <아이디> --display-name <이름>   # 계정 만들기
 ```
 
-상태를 바꾸는 요청(POST·DELETE 등)은 `Origin` 헤더가 `CLOZE_PUBLIC_ORIGIN`(기본 `http://localhost:8000`)일 때만 받는다. curl로 시험할 때는 `-H "Origin: http://localhost:8000"`을 붙인다.
-
-웹 페이지는 `frontend/`에서 `npm run build`로 만든 `frontend/dist/`를 같은 주소(`/`)로 내보낸다. 빌드 전에는 API만 뜬다.
+- `.env`에 `CLOZE_SESSION_SECRET`(32자 이상)이 없으면 서버가 뜨지 않는다. 로컬도 `.env.example`에 적힌 명령으로 각자 만들어 넣고, `CLOZE_COOKIE_SECURE=false`로 둔다(http라 Secure 쿠키가 돌아오지 않는다).
+- `--loop asyncio:SelectorEventLoop`: Windows에서 uvicorn은 Proactor 루프를 쓰는데, psycopg 비동기 모드는 이 루프에서 돌지 않는다(DB를 쓰는 요청이 500). Linux에서는 원래 기본값이라 붙여도 같다.
+- 상태를 바꾸는 요청(POST·DELETE 등)은 `Origin` 헤더가 `CLOZE_PUBLIC_ORIGIN`(기본 `http://localhost:8000`)일 때만 받는다. curl로 시험할 때는 `-H "Origin: http://localhost:8000"`을 붙인다.
+- 웹 페이지는 `frontend/`에서 `npm run build`로 만든 `frontend/dist/`를 같은 주소(`/`)로 내보낸다. 빌드 전에는 API만 뜬다.
 
 ### DB (PostgreSQL)
 
@@ -88,5 +105,29 @@ uv run taskiq worker cloze.worker:broker --max-async-tasks 1  # 워커
 - 작업 제한 시간(`CLOZE_TASK_TIMEOUT_S`)은 `CLOZE_QUEUE_IDLE_TIMEOUT_MS`보다 짧아야 한다. 어기면 설정을 읽을 때 실패한다([신뢰성 설계 2절](docs/design/reliability.md#2-시간-설정-초기값)).
 - 처리 중에 죽은 워커의 작업은 `idle_timeout`이 지난 **뒤 새 작업이 하나 들어올 때** 다른 워커가 넘겨받는다. 새 작업이 없으면 넘겨받지 않는다(PR의 재배달 실험).
 - 재배달 실험: idle을 줄여 워커를 띄우고(`CLOZE_TASK_TIMEOUT_S=30 CLOZE_QUEUE_IDLE_TIMEOUT_MS=60000 uv run taskiq worker cloze.worker:broker scripts.redelivery_experiment --max-async-tasks 1`), `uv run python -m scripts.redelivery_experiment B`로 등록한 뒤 "받음" 로그가 나오면 워커를 강제 종료한다.
+
+### 배포 (시연 기기)
+
+`develop`에 머지되면 `.github/workflows/image.yml`이 이미지를 `ghcr.io/best-vibing/cloze:develop`(과 `:sha-<커밋>`)으로 올린다. 시연 기기는 레포를 받아 두고 `deploy/compose.yml`로 그 이미지를 띄운다([ADR-007](docs/decisions/ADR-007-deploy-demo-machine-tailscale.md), 아키텍처 7장). 이미지는 공개라 로그인 없이 받는다.
+
+처음 한 번:
+
+```
+copy deploy\.env.example deploy\.env          # 값을 채운다(비밀번호·세션 키·Gemini 키·공개 주소)
+docker compose -f deploy/compose.yml up -d     # migrate가 먼저 돌고 api·worker가 뜬다
+docker compose -f deploy/compose.yml run --rm api python -m cloze.cli.accounts create-user <아이디> --display-name <이름>
+```
+
+새 이미지로 바꿀 때(이때도 migrate가 먼저 돈다):
+
+```
+docker compose -f deploy/compose.yml pull
+docker compose -f deploy/compose.yml up -d
+```
+
+- API는 `127.0.0.1:8000`에만 열린다. 바깥 노출은 호스트의 Tailscale이 맡는다. 개발 중에는 `tailscale serve --bg 8000`(같은 tailnet의 팀원만), 발표·리허설 때만 `tailscale funnel --bg 8000`(누구나), 끝나면 `tailscale funnel --bg off`.
+- 확인: `curl http://127.0.0.1:8000/health`가 `{"status":"ok"}`이고, 다른 팀원 기기에서 `https://<기기>.<tailnet>.ts.net/health`가 열리면 된다.
+- 되돌리기: `deploy/.env`의 `CLOZE_IMAGE_TAG`를 `sha-<이전 커밋>`으로 바꾸고 `up -d`. 마이그레이션은 추가만 하므로 옛 이미지도 새 테이블에서 돈다.
+- 데이터(`pgdata`·`storage` 볼륨)는 `down`으로는 남고 `down -v`를 붙이면 지워진다. 발표 뒤에 지운다.
 
 수업 PDF 같은 기준 자료는 저작권 때문에 레포에 넣지 않는다. 로컬 폴더에 두고 `CLOZE_SAMPLES_DIR`로 가리킨다. 테스트용으로 직접 만든 작은 PDF만 `tests/fixtures/`에 커밋한다.
