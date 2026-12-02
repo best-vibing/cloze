@@ -37,6 +37,16 @@ export const uploadErrorMessage = (error) => requestErrorMessage(error, "다시 
 /** 버튼 동작(답안 제출·정답 공개·다시 만들기) 오류 → 화면 문장. */
 export const actionErrorMessage = (error) => requestErrorMessage(error, "다시 눌러 주세요.");
 
+// 세트 조회의 fallback_reason(계약 2절, #148) → 화면 문장. 서버는 코드만 주고 문장은 화면이 정한다.
+// 규칙 기반 선택은 seed가 점수 순서를 바꾸지 않아, 이때 다시 만들면 같은 빈칸이 나온다(#157 실측).
+const FALLBACK = {
+  llm_quota: "오늘 쓸 수 있는 AI 사용량을 다 써서 규칙으로 고른 빈칸이 있어요.",
+  llm_unavailable: "AI를 쓰지 못해 규칙으로 고른 빈칸이 있어요.",
+};
+
+/** fallback_reason → 화면 문장. null이면 빈 글자, 모르는 코드면 llm_unavailable 문장이다. */
+export const fallbackMessage = (code) => (code ? (FALLBACK[code] ?? FALLBACK.llm_unavailable) : "");
+
 const TIME = new Intl.DateTimeFormat("ko-KR", { dateStyle: "short", timeStyle: "short" });
 
 /** 서버가 준 ISO 시각 → "26. 11. 28. 오후 3:05". 읽을 수 없는 값이면 빈 글자다(format은 Invalid Date에서 예외를 낸다). */

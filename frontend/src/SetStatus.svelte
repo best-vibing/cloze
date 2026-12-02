@@ -14,7 +14,7 @@
   import AttemptHistory from "./AttemptHistory.svelte";
   import BlankPage from "./BlankPage.svelte";
   import { blockedByIme, trackComposition } from "./ime.js";
-  import { actionErrorMessage, canResend } from "./messages.js";
+  import { actionErrorMessage, canResend, fallbackMessage } from "./messages.js";
 
   let { setId } = $props();
 
@@ -234,6 +234,9 @@
     !!blankSet?.document_id &&
       (blankSet.error ? blankSet.error.code !== "unreadable_pdf" : blankCount > 0 || blankSet.status === "partial"),
   );
+  // 규칙 기반으로 고른 쪽이 있으면 다시 만들어도 같은 빈칸이 나올 수 있다(#157 실측). 버튼은 두고 알리기만 한다.
+  // AI를 다시 쓸 수 있게 되면(하루 한도는 다음 날 풀림) 다시 만들기로 다른 빈칸을 받을 수 있어서다.
+  const fallbackNote = $derived(fallbackMessage(blankSet?.fallback_reason));
   // 제출하지 않은 입력은 다시 만들면(새 세트 화면으로 가면) 사라진다.
   const unsent = $derived(!attempt && blankIds.some((id) => (values[id] ?? "").trim()));
 
@@ -287,6 +290,11 @@
         {:else}
           <p>{pages.length}쪽, 빈칸 {blankCount}개를 받았어요.</p>
         {/if}
+        {#if fallbackNote && blankCount}
+          <p class="muted">
+            {fallbackNote}{#if remakeWorth}{" "}지금 다시 만들면 같은 빈칸이 나올 수 있어요.{/if}
+          </p>
+        {/if}
         {#if attempts.length}<AttemptHistory {attempts} />{/if}
       {/if}
     </section>
@@ -336,7 +344,10 @@
     <p class="problem" role="alert">{actionProblem}</p>
     <div class="actions">
       {#if askingRemake && unsent}
-        <span>제출하지 않은 답은 저장되지 않아요. 다른 빈칸으로 새로 만들까요?</span>
+        <span>
+          제출하지 않은 답은 저장되지 않아요.
+          {fallbackNote ? "같은 빈칸이 나올 수 있는데 새로 만들까요?" : "다른 빈칸으로 새로 만들까요?"}
+        </span>
         <button type="button" onclick={() => (askingRemake = false)}>계속 풀기</button>
         <button type="button" class="primary" disabled={busy !== ""} onclick={() => remake(true)}>
           {busy === "remake" ? "새로 만드는 중…" : "새로 만들기"}
