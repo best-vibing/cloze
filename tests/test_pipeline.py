@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
@@ -77,6 +78,20 @@ def test_analyze_prepared_pdf_without_live_api(name: str, expected_word: str) ->
     call = ask.await_args
     assert call is not None
     assert expected_word in call.args[0]
+
+
+def test_analyze_prepared_pdf_counts_the_prompt_before_generation() -> None:
+    pdf = (Path(__file__).parent / "fixtures" / "sample.pdf").read_bytes()
+    pages = pipeline.prepare(pdf)
+    count = AsyncMock(return_value=100)
+
+    async def ask(prompt: str, schema: dict[str, object]) -> dict[str, str]:
+        count.assert_awaited_once_with(prompt)
+        return {"doc_type": "강의 슬라이드", "preset": "concept", "reason": "테스트 응답"}
+
+    result = asyncio.run(pipeline.analyze_document(pages, ask, count_tokens=count))
+
+    assert result["source"] == "llm"
 
 
 def test_prepare_rejects_document_with_only_repeated_footer(
@@ -186,6 +201,46 @@ def test_build_after_permanent_error_skips_completed_and_keeps_low_text_pages(
     ]
 
 
+@pytest.mark.parametrize(
+    ("failure", "level", "kind"),
+    [
+        (LLMQuotaExhausted, logging.WARNING, "하루 한도"),
+        (LLMPermanentError, logging.ERROR, "LLMPermanentError"),
+    ],
+)
+def test_build_logs_permanent_error_once_without_error_text(
+    caplog: pytest.LogCaptureFixture, failure: type[LLMPermanentError], level: int, kind: str
+) -> None:
+    ask = AsyncMock(side_effect=failure("response body with secret"))
+
+    async def run() -> list[pipeline.PageResult]:
+        return [
+            result
+            async for result in pipeline.build(
+                [
+                    prepared_page(1, ("short", "line"), has_text=False),
+                    prepared_page(2, ("molecular", "theory")),
+                    prepared_page(3, ("velocity", "momentum")),
+                ],
+                Policy(seed=2, density=50),
+                Mock(return_value=ask),
+                skip_pages=set(),
+                analysis=None,
+                avoid_ids={},
+            )
+        ]
+
+    with caplog.at_level(logging.INFO, logger="cloze.core.pipeline"):
+        asyncio.run(run())
+
+    ask.assert_awaited_once()
+    (record,) = [r for r in caplog.records if r.name == "cloze.core.pipeline"]
+    assert record.levelno == level
+    assert kind in record.getMessage()
+    assert "2쪽부터" in record.getMessage()
+    assert "secret" not in caplog.text
+
+
 def test_build_propagates_transient_error_for_worker_retry() -> None:
     ask = AsyncMock(side_effect=LLMTransientError("try later"))
 
@@ -233,3 +288,31 @@ def test_build_retries_a_selection_with_an_exposed_answer() -> None:
     retry_prompt = ask.await_args_list[1].args[0]
     assert "answer_exposed" in retry_prompt
     assert "token_ids" in retry_prompt
+
+
+def test_build_retry_asks_gemini_with_the_next_seed() -> None:
+    # 가짜 ask_llm이 seed를 기록한다. 두 번 다 거절되면 규칙 선택기로 넘어간다(#135).
+    seeds: list[int] = []
+
+    async def ask(
+        prompt: str, schema: dict[str, object], /, *, seed: int, temperature: float
+    ) -> dict[str, object]:
+        seeds.append(seed)
+        raise LLMInvalidResponse("bad schema")
+
+    async def run() -> list[pipeline.PageResult]:
+        return [
+            result
+            async for result in pipeline.build(
+                [prepared_page(1)],
+                Policy(preset="concept", seed=7, density=50),
+                Mock(return_value=ask),
+                skip_pages=set(),
+                analysis=None,
+                avoid_ids={},
+            )
+        ]
+
+    assert [result.source for result in asyncio.run(run())] == ["rule"]
+    assert [result.source for result in asyncio.run(run())] == ["rule"]
+    assert seeds == [7, 8, 7, 8]

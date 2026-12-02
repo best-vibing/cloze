@@ -34,7 +34,7 @@
 
 규칙 기반 선택기(`select/rule`)는 `ask_llm` 대신 문서 통계(`doc_stats`: 정규화한 단어의 빈도, 제목급 줄의 단어)를 받는다.
 
-`spans`의 칸 하나는 토큰 하나이거나, 같은 줄에서 id가 이어진 여러 토큰(구)이다. 규칙 기반 선택기와 Gemini 선택기 모두 구를 만든다. 게이트는 구를 받되 같은 줄에서 id가 이어지지 않거나 최대 길이([`MAX_PHRASE_TOKENS`](../../cloze/core/phrase.py))를 넘으면 `invalid_span`으로 버린다([선택 3절](selection-and-quality-gate.md#3-프롬프트-입력-형식)).
+`spans`의 칸 하나는 토큰 하나이거나, 같은 줄에서 id가 이어진 여러 토큰(구)이다. 규칙 기반 선택기와 Gemini 선택기 모두 구를 만든다. 게이트는 구를 받되 같은 줄에서 id가 이어지지 않거나 최대 길이([`MAX_PHRASE_TOKENS`](../../cloze/core/phrase.py))를 넘으면 `invalid_span`으로, 문장 조각이면(구를 끊는 조건, [#130](https://github.com/best-vibing/cloze/issues/130)) `phrase_break`로 버린다([선택 3절](selection-and-quality-gate.md#3-프롬프트-입력-형식)).
 
 추출 토큰(`Token`)과 선택기 출력(`Selection`)의 필드·허용값은 [`core/models.py`](../../cloze/core/models.py)가 기준이다. 선택기 출력의 `source`는 `gemini / rule`이며, 페이지 결과의 `selection.source`와는 구분한다(1.4절). 빈칸이 없을 때의 `none`은 파이프라인이 붙이며 `Selection` 모델에는 포함하지 않는다.
 
@@ -45,6 +45,8 @@
 글자색과 redact가 반환한 배경색을 채워야 한다.
 
 [`pipeline`](../../cloze/core/pipeline.py)의 `prepare`는 다시 만들기에 재사용할 페이지를 반환하고(L2), `analyze_document`는 워커가 페이지 생성 전에 저장할 자동 분석 결과를 반환한다. `build`는 완료된 페이지를 건너뛰고(L4), 페이지별 이전 토큰 ID와 호출 기록기가 적용된 `ask_llm_for`를 사용한다. 워커는 결과를 받은 순서대로 저장할 수 있다.
+
+`pipeline.analyze_document`는 호출자가 전달한 `count_tokens`를 [자동 분석기의 토큰 예산 검사](selection-and-quality-gate.md#1-자료-분석-제작-방식이-auto일-때)에 사용한다. 계산과 생성 호출의 기록은 호출자가 맡는다.
 
 `filter`가 문서 전체를 받는 이유: 머리글·바닥글은 여러 페이지에서 같은 위치에 반복되는 글로 판정하므로 한 페이지만 봐서는 알 수 없다. 기준을 넘는 위치 묶음은 모두 뺀다(두 장 모아찍기 PDF는 바닥글이 한 쪽에 두 번 나온다). 그렇게 확인된 바닥글 문구로 문서의 다른 곳(표지 등)에서 **줄 전체가 바닥글 구절로만 이루어져 있으면** 그 줄의 토큰도 `footer_phrase`로 뺀다. 본문 문장 속에 같은 구절이 나오면("Vibe coding is a way …") 학습 내용이므로 후보로 남긴다. 구절은 바닥글 줄을 구분 기호나 큰 간격으로 나눈 것이고, 토큰 두 개 이상인 구절만 맞춘다. 한 단어로 맞추면 본문의 정상 단어까지 빠지기 때문이다. 비교는 `word_key`(대소문자·앞뒤 부호·조사 무시)로 한다. 값과 규칙은 [`core/filter`](../../cloze/core/filter.py)가 기준이다.
 
@@ -66,9 +68,9 @@ Gemini 선택기는 선택적 키워드 `seed`와 `temperature`를 함께 넘긴
 | 오류 | 언제 | `pipeline`의 처리 | 작업 결과 |
 |---|---|---|---|
 | `LLMTransientError` | 5xx·408·타임아웃이 infra 재시도(3회) 뒤에도 계속되거나, 분당 한도 429가 대기 상한까지 계속됨([신뢰성 설계](reliability.md) 1·2절) | 잡지 않고 올려 보낸다 | 작업 재실행(끝난 페이지는 건너뜀) |
-| `LLMQuotaExhausted` (`LLMPermanentError`의 하위 타입) | 하루 한도 429, 또는 어느 한도인지 모르는 429가 대기 상한까지 계속됨 | `LLMPermanentError`와 같다. 하루 한도만 따로 다루는 처리는 [#120](https://github.com/best-vibing/cloze/issues/120) 다음 단계 | 계속 진행. 운영 경보를 즉시 보낸다 |
+| `LLMQuotaExhausted` (`LLMPermanentError`의 하위 타입) | 하루 한도 429, 또는 어느 한도인지 모르는 429가 대기 상한까지 계속됨 | `LLMPermanentError`와 같다. 하루 한도만 따로 다루는 처리(다음 세트, 사용자 안내)는 아직 없다([#120](https://github.com/best-vibing/cloze/issues/120) 후속) | 계속 진행. WARNING 로그 |
 | `LLMInvalidResponse` | 응답을 파싱할 수 없거나 스키마와 다름 | 검증 실패로 취급: 사유를 붙여 1회 재시도 → 규칙 기반 | 계속 진행 |
-| `LLMPermanentError` | 인증 실패, 설정 오류, 없는 모델 | 그 세트의 남은 페이지는 LLM을 부르지 않고 규칙 기반으로 만든다. 분석이면 기본 방식 | 계속 진행. 운영 경보를 즉시 보낸다 |
+| `LLMPermanentError` | 인증 실패, 설정 오류, 없는 모델 | 그 세트의 남은 페이지는 LLM을 부르지 않고 규칙 기반으로 만든다. 분석이면 기본 방식 | 계속 진행. ERROR 로그(경보 수단은 아직 없음, [신뢰성 설계](reliability.md) 1절) |
 
 #### 생성 시도 기록 (선택)
 
