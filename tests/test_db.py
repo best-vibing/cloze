@@ -5,10 +5,11 @@ import asyncio
 import importlib
 import os
 import pkgutil
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
-from alembic import command
 from alembic.config import Config
 from alembic.script import ScriptDirectory
 from sqlalchemy import create_engine, inspect, text
@@ -84,20 +85,32 @@ def _fallback_reason_column(url: str) -> bool:
     return any(column["name"] == "fallback_reason" for column in columns)
 
 
+def _alembic(*args: str) -> None:
+    # 따로 띄운다. 같은 프로세스에서 돌리면 env.py의 fileConfig가 이미 있는 로거를 꺼서
+    # 뒤에 도는 caplog 테스트가 로그를 받지 못한다.
+    result = subprocess.run(  # noqa: S603  # 고정된 인자로 이 저장소의 alembic만 실행한다
+        [sys.executable, "-m", "alembic", "-c", str(ALEMBIC_INI), *args],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr[-1000:]
+
+
 def test_fallback_reason_migration_downgrades_and_upgrades() -> None:
     # #148: 마지막 마이그레이션을 되돌렸다가 다시 올린다. 끝나면 DB는 다시 head다.
     url = load_settings().database_url.get_secret_value()
-    config = Config(str(ALEMBIC_INI))
     try:
-        command.upgrade(config, "head")
+        _fallback_reason_column(url)
     except OperationalError:
         if os.environ.get("CI"):
             raise
         pytest.skip("로컬 DB가 없다: docker compose up -d postgres")
+    _alembic("upgrade", "head")
     assert _fallback_reason_column(url)
-    command.downgrade(config, FALLBACK_REASON_DOWN)
+    _alembic("downgrade", FALLBACK_REASON_DOWN)
     try:
         assert not _fallback_reason_column(url)
     finally:
-        command.upgrade(config, "head")
+        _alembic("upgrade", "head")
     assert _fallback_reason_column(url)
