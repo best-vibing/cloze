@@ -108,12 +108,13 @@ uv run taskiq worker cloze.worker:broker --max-async-tasks 1  # 워커
 
 ### 배포 (시연 기기)
 
-`develop`에 머지되면 `.github/workflows/image.yml`이 이미지를 `ghcr.io/best-vibing/cloze:develop`(과 `:sha-<커밋>`)으로 올린다. 시연 기기는 레포를 받아 두고 `deploy/compose.yml`로 그 이미지를 띄운다([ADR-007](docs/decisions/ADR-007-deploy-demo-machine-tailscale.md), 아키텍처 7장). 이미지는 공개라 로그인 없이 받는다.
+`develop`에 머지되면 `.github/workflows/image.yml`이 이미지를 `ghcr.io/best-vibing/cloze:develop`(과 `:sha-<커밋>`)으로 올린다. 시연 기기는 레포를 받아 두고 `deploy/compose.yml`로 그 이미지를 띄운다([ADR-007](docs/decisions/ADR-007-deploy-demo-machine-tailscale.md), 아키텍처 7장). 이미지는 비공개다(GHCR 조직 패키지의 기본값). 시연 기기는 `read:packages` 권한만 있는 classic 토큰으로 한 번 로그인해서 받는다(#60). fine-grained 토큰은 GHCR에서 쓸 수 없다.
 
 처음 한 번:
 
 ```
 copy deploy\.env.example deploy\.env          # 값을 채운다(비밀번호·세션 키·Gemini 키·공개 주소)
+docker login ghcr.io -u <GitHub 아이디>       # Password에 read:packages 토큰을 붙여 넣는다(-p로 넘기지 않는다)
 docker compose -f deploy/compose.yml up -d     # migrate가 먼저 돌고 api·worker가 뜬다
 docker compose -f deploy/compose.yml run --rm api python -m cloze.cli.accounts create-user <아이디> --display-name <이름>
 ```
