@@ -48,11 +48,13 @@
     }
   }
 
-  // 로그인한 뒤에는 "로그인이 필요해요" 문구만 지운다. 보내지 못한 업로드는 "다시 보내기"로 남는다.
+  // 로그인한 뒤에는 "로그인이 필요해요" 문구를 다시 보내라는 안내로 바꾼다. 보내지 못한 업로드는 "다시 보내기"로 남는다.
+  // 로그아웃 실패 문구도 지운다. 다시 로그인했으니 더는 맞지 않는다.
   onMount(() => {
     const clear = () => {
-      if (loginBlocked) problem = "";
+      if (loginBlocked) problem = retry ? `로그인했어요. ${retry.file.name} 파일을 다시 보내 주세요.` : "";
       loginBlocked = false;
+      signOutProblem = "";
     };
     window.addEventListener(LOGGED_IN, clear);
     return () => window.removeEventListener(LOGGED_IN, clear);
