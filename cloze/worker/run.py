@@ -12,6 +12,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any, Literal
 
+from pydantic import ValidationError
 from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -243,7 +244,10 @@ async def _saved_tokens(
             PageTokens.model_validate_json(await asyncio.to_thread(storage.read, key))
             for key in keys
         ]
-    except FileNotFoundError:
+    except (FileNotFoundError, ValidationError):
+        # 파일이 없거나 깨졌으면(PageTokens 모양이 바뀌었는데 EXTRACT_VERSION을 안 올린 경우 등)
+        # 처음부터 추출한다. 던지면 이 문서로 만드는 세트가 매번 실패한다.
+        logger.warning("문서 %s 토큰 저장본을 못 읽어 다시 추출한다", document.id, exc_info=True)
         return None
 
 
