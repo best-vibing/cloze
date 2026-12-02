@@ -5,6 +5,7 @@ PR #15의 모델은 수정하지 않고 읽기 전용 Protocol로 토큰 필드�
 """
 
 import json
+import logging
 from collections.abc import Awaitable, Callable, Sequence
 from math import isfinite
 from statistics import median
@@ -12,7 +13,14 @@ from typing import Any, Protocol
 
 from jsonschema import Draft202012Validator, ValidationError
 
-from cloze.core.errors import LLMInvalidResponse, LLMPermanentError, LLMTransientError
+from cloze.core.errors import (
+    LLMInvalidResponse,
+    LLMPermanentError,
+    LLMQuotaExhausted,
+    LLMTransientError,
+)
+
+logger = logging.getLogger(__name__)
 
 FRONT_PAGE_COUNT = 2
 SPREAD_PAGE_COUNT = 5
@@ -39,6 +47,8 @@ _INSTRUCTIONS = (
     "reason에 선택 이유를 작성하세요. JSON 객체만 반환하세요.\nPDF_DATA\n"
 )
 _DATA_END = "\nEND_PDF_DATA"
+# 호출 실패 때 사용자에게 preset_reason으로 나가는 문장. 예외 종류는 로그에만 남긴다.
+CALL_FAILED_REASON = "자료 분석을 하지 못해 기본 방식으로 진행합니다"
 
 
 class AnalysisToken(Protocol):
@@ -354,7 +364,16 @@ async def analyze_document(
     except LLMInvalidResponse:
         return _default_result("자료 분석 응답 형식 또는 허용값 오류")
     except (LLMTransientError, LLMPermanentError, TimeoutError) as error:
-        return _default_result(f"자료 분석 호출 실패: {type(error).__name__}")
+        _log_call_failure(error)
+        return _default_result(CALL_FAILED_REASON)
+
+
+def _log_call_failure(error: Exception) -> None:
+    """예외 종류만 남긴다. 예외 문장에는 응답 본문이 들어 있을 수 있어 남기지 않는다."""
+    if isinstance(error, LLMQuotaExhausted):
+        logger.warning("Gemini 한도 소진: 자료 분석은 기본 방식으로 진행한다")
+    else:
+        logger.warning("자료 분석 호출 실패(%s): 기본 방식으로 진행한다", type(error).__name__)
 
 
 def _has_analysis_text(pages: Sequence[Sequence[AnalysisToken]]) -> bool:

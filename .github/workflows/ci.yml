@@ -23,6 +23,15 @@ jobs:
           --health-cmd "pg_isready -U cloze"
           --health-interval 2s
           --health-retries 15
+      # Redis 테스트(한도 플래그 저장소)도 건너뛰지 않으려고 함께 띄운다. 주소는 config.py 기본값과 같다.
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 2s
+          --health-retries 15
     steps:
       - uses: actions/checkout@v7
       # setup-uv는 주 버전 태그(v10)를 제공하지 않아 정확한 버전으로 고정한다

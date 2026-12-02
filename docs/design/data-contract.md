@@ -66,9 +66,9 @@ Gemini 선택기는 선택적 키워드 `seed`와 `temperature`를 함께 넘긴
 | 오류 | 언제 | `pipeline`의 처리 | 작업 결과 |
 |---|---|---|---|
 | `LLMTransientError` | 5xx·408·타임아웃이 infra 재시도(3회) 뒤에도 계속되거나, 분당 한도 429가 대기 상한까지 계속됨([신뢰성 설계](reliability.md) 1·2절) | 잡지 않고 올려 보낸다 | 작업 재실행(끝난 페이지는 건너뜀) |
-| `LLMQuotaExhausted` (`LLMPermanentError`의 하위 타입) | 하루 한도 429, 또는 어느 한도인지 모르는 429가 대기 상한까지 계속됨 | `LLMPermanentError`와 같다. 하루 한도만 따로 다루는 처리는 [#120](https://github.com/best-vibing/cloze/issues/120) 다음 단계 | 계속 진행. 운영 경보를 즉시 보낸다 |
+| `LLMQuotaExhausted` (`LLMPermanentError`의 하위 타입) | 하루 한도 429, 또는 어느 한도인지 모르는 429가 대기 상한까지 계속됨. 또는 앞선 호출이 세운 한도 플래그가 아직 살아 있음(이때는 전송하지 않고 `on_attempt`도 부르지 않는다. [신뢰성 설계](reliability.md) 1절) | `LLMPermanentError`와 같다. 그만 부른 쪽부터 `PageResult.fallback_reason = "llm_quota"` | 계속 진행. WARNING 로그 |
 | `LLMInvalidResponse` | 응답을 파싱할 수 없거나 스키마와 다름 | 검증 실패로 취급: 사유를 붙여 1회 재시도 → 규칙 기반 | 계속 진행 |
-| `LLMPermanentError` | 인증 실패, 설정 오류, 없는 모델 | 그 세트의 남은 페이지는 LLM을 부르지 않고 규칙 기반으로 만든다. 분석이면 기본 방식 | 계속 진행. 운영 경보를 즉시 보낸다 |
+| `LLMPermanentError` | 인증 실패, 설정 오류, 없는 모델 | 그 세트의 남은 페이지는 LLM을 부르지 않고 규칙 기반으로 만든다. 그만 부른 쪽부터 `PageResult.fallback_reason = "llm_unavailable"`. 분석이면 기본 방식(사용자용 `reason`은 고정 문장, 예외 종류는 로그에만) | 계속 진행. ERROR 로그(경보 수단은 아직 없음, [신뢰성 설계](reliability.md) 1절) |
 
 #### 생성 시도 기록 (선택)
 
@@ -140,6 +140,8 @@ permanent로 전달한다. 종료는 자동 재시도하거나 생성 기록을 
 | `blanks[].type` | `text`, `number`, `term` |
 | `blanks[].style` | 입력칸 표시 정보(글자 크기 비율·글자색·배경색). [채점·입력칸 표시](grading-and-overlay.md) 3.1 |
 | `selection.source` | `gemini`, `rule`(규칙 기반), `none`(게이트 미달 등으로 빈칸이 없을 때 파이프라인이 부여) |
+
+[`PageResult`](../../cloze/core/pipeline.py)에는 위 파일에 쓰지 않는 `fallback_reason`(`null`·`"llm_quota"`·`"llm_unavailable"`)이 있다. 그 세트에서 Gemini를 영구 오류로 그만 부른 이유이고, 그만 부른 쪽부터 남은 모든 쪽에 같은 값이 들어간다(1.3 표). `selection.source`의 뜻은 그대로다. 세트 단위로 모아 저장·응답하는 것은 2절의 후속 작업이다.
 
 ## 2. API
 
@@ -217,6 +219,8 @@ permanent로 전달한다. 종료는 자동 재시도하거나 생성 기록을 
 **인증:** 웹 페이지와 `POST /auth/login` 외의 모든 API와 `/images`는 세션 쿠키가 필요하다(없으면 `unauthorized`). 서버는 요청마다 사용자가 존재하고 쿠키의 `session_version`이 맞는지 확인한다. 상태를 바꾸는 요청은 `Origin`이 자기 주소(설정 `CLOZE_PUBLIC_ORIGIN`)일 때만 받는다(CSRF 방어). 헤더가 없거나 다르면 `forbidden_origin`. 쿠키의 Secure 속성은 설정 `COOKIE_SECURE`(기본 켬)로 로컬 개발에서만 끌 수 있다.
 
 **계정 관리:** API가 아니라 CLI로 한다. 가입 엔드포인트는 없다(ADR-007). `create-user`(아이디·비밀번호·표시 이름), `set-password`(비밀번호 재설정, `session_version`을 올려 기존 세션을 끊음), `delete-user`(그 사용자의 문서에 삭제 표시 → 정리 작업이 실제 삭제, 세션도 바로 끊김).
+
+**후속 작업([#52](https://github.com/best-vibing/cloze/issues/52) 이후, [#148](https://github.com/best-vibing/cloze/issues/148) 3단계):** 위 응답에 세트 필드 `fallback_reason: null | "llm_quota" | "llm_unavailable"`을 추가한다. Gemini 하루 한도나 영구 오류로 규칙 기반 선택에 넘어간 세트임을 알리는 값이고, 화면 문구는 프론트가 코드별로 정한다. 파이프라인은 이미 쪽 결과(1.4 아래)로 이 이유를 내보내지만, DB 저장과 응답 필드는 아직 없다.
 
 `image_url`은 API의 `/images/{key}?exp=…&sig=…` 경로(같은 주소의 상대 경로)이고, 짧게 만료된다(만료 시간은 [신뢰성 설계](reliability.md) 2절). 서명은 `{exp}:{key}`의 HMAC-SHA256이고 키는 설정 `CLOZE_IMAGE_SIGNING_KEY`다([`cloze/infra/signed_url.py`](../../cloze/infra/signed_url.py)). 이미지 응답의 브라우저 캐시는 주소가 만료될 때까지만(`Cache-Control: private, max-age=남은 초`). 이미지를 불러오다 만료로 실패하면 프론트는 `GET /blank-sets/{id}`를 한 번 다시 불러 새 URL을 받는다.
 

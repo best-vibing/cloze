@@ -1,5 +1,6 @@
 """Prepare and build the page results consumed by the worker."""
 
+import logging
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal
@@ -8,7 +9,7 @@ from PIL.Image import Image
 
 from cloze.core.analyze import PRESETS, AskLLM
 from cloze.core.analyze import analyze_document as analyze_tokens
-from cloze.core.errors import LLMInvalidResponse, LLMPermanentError
+from cloze.core.errors import LLMInvalidResponse, LLMPermanentError, LLMQuotaExhausted
 from cloze.core.extract import extract_tokens
 from cloze.core.extract.render import render_page
 from cloze.core.filter import filter_candidates
@@ -17,6 +18,8 @@ from cloze.core.models import Blank, BlankStyle, PageCandidates, PageTokens, Pol
 from cloze.core.redact import encode_webp, redact
 from cloze.core.select.gemini import AskSelectorLLM, RetryFeedback, select_gemini
 from cloze.core.select.rule import build_doc_stats, select_rule
+
+logger = logging.getLogger(__name__)
 
 
 class UnreadablePDFError(ValueError):
@@ -60,10 +63,21 @@ def _has_readable_text(page: PageTokens, candidates: PageCandidates) -> bool:
 
 
 type SelectionSource = Literal["gemini", "rule", "none"]
+# Gemini를 그만 부른 이유. 하루 한도(LLMQuotaExhausted)는 llm_quota,
+# 그 밖의 LLMPermanentError는 llm_unavailable. 세트의 fallback_reason(#148)이 될 값이다.
+type FallbackReason = Literal["llm_quota", "llm_unavailable"]
 
 
 @dataclass(frozen=True)
 class PageResult:
+    """한 쪽의 결과.
+
+    fallback_reason은 이 쪽을 만들 때 그 세트에서 Gemini를 이미 그만 불렀다면 그 이유다.
+    그만 부르기로 한 쪽부터 남은 모든 쪽(글자가 없는 쪽 포함)에 같은 값이 들어가고,
+    그 앞의 쪽과 Gemini 없이 돌린 실행(ask_llm_for=None)은 None이다.
+    source(selection_source)의 뜻은 바꾸지 않는다.
+    """
+
     page_no: int
     tokens: PageTokens
     blanks: list[Blank]
@@ -73,6 +87,7 @@ class PageResult:
     survival_ratio: float
     candidates: PageCandidates
     gate: GateResult | None
+    fallback_reason: FallbackReason | None = None
 
 
 async def analyze_document(pages: Sequence[PreparedPage], ask_llm: AskLLM) -> dict[str, str]:
@@ -95,7 +110,8 @@ async def _try_gemini(
     policy: Policy,
     ask: AskSelectorLLM,
     avoid: set[int],
-) -> tuple[GateResult | None, int, bool]:
+) -> tuple[GateResult | None, int, FallbackReason | None]:
+    """Gemini로 한 쪽을 고른다. 세 번째 값은 영구 오류로 Gemini를 그만 부를 때의 이유다."""
     feedback: RetryFeedback | None = None
     previous: Mapping[str, object] | None = None
     attempts = 0
@@ -114,18 +130,40 @@ async def _try_gemini(
             selection = await select_gemini(
                 page, candidates, policy, record_response, avoid=avoid, retry=feedback
             )
-        except LLMPermanentError:
-            return None, attempts, True
+        except LLMPermanentError as error:
+            _log_permanent_failure(error, page.page.page_no)
+            return None, attempts, _fallback_reason(error)
         except LLMInvalidResponse as error:
             reason = str(error)
         else:
             result = apply_gate(page, candidates, selection, policy)
             if result.passed:
-                return result, attempts, False
+                return result, attempts, None
             reasons = sorted({item.reason for item in result.rejected})
             reason = f"survival_ratio={result.quality['survival_ratio']:.3f}; {', '.join(reasons)}"
         feedback = RetryFeedback(previous_response=dict(previous or {}), reason=reason)
-    return None, attempts, False
+    return None, attempts, None
+
+
+def _fallback_reason(error: LLMPermanentError) -> FallbackReason:
+    return "llm_quota" if isinstance(error, LLMQuotaExhausted) else "llm_unavailable"
+
+
+def _log_permanent_failure(error: LLMPermanentError, page_no: int) -> None:
+    """운영 경보 대신 남기는 로그. 세트마다 한 번, Gemini를 그만 부르기로 한 쪽에서 남는다.
+
+    예외 문장은 남기지 않는다. infra는 고정 문장만 넣지만 다른 구현이 응답 본문을 넣을 수 있다.
+    하루 한도는 태평양 시간 자정에 저절로 풀리므로 WARNING,
+    인증·설정 오류는 사람이 고쳐야 하므로 ERROR.
+    """
+    if isinstance(error, LLMQuotaExhausted):
+        logger.warning("Gemini 하루 한도 소진: %d쪽부터 남은 쪽을 규칙 기반으로 만든다", page_no)
+    else:
+        logger.error(
+            "Gemini 영구 오류(%s): %d쪽부터 남은 쪽을 규칙 기반으로 만든다",
+            type(error).__name__,
+            page_no,
+        )
 
 
 def _page_result(
@@ -134,6 +172,7 @@ def _page_result(
     gate: GateResult | None,
     source: SelectionSource,
     attempts: int,
+    fallback_reason: FallbackReason | None,
 ) -> PageResult:
     accepted = gate.blanks if gate is not None and gate.passed else []
     result = redact(page.image, [blank.bbox for blank in accepted])
@@ -160,6 +199,7 @@ def _page_result(
         gate.quality["survival_ratio"] if gate is not None else 0.0,
         candidates,
         gate,
+        fallback_reason,
     )
 
 
@@ -177,28 +217,32 @@ async def build(
     analysis: Mapping[str, str] | None,
     avoid_ids: dict[int, set[int]],
 ) -> AsyncIterator[PageResult]:
-    """Yield each finished page. Transient failures are left to the worker."""
+    """Yield each finished page. Transient failures are left to the worker.
+
+    Gemini를 그만 부른 이유는 그 뒤에 나오는 PageResult.fallback_reason으로 알린다.
+    async generator는 값을 return할 수 없어서 쪽 결과에 싣는다.
+    """
     applied = _resolved_policy(policy, analysis)
     tokens = [page.tokens for page in pages]
     candidates = filter_candidates(tokens, applied)
     stats = build_doc_stats(tokens, candidates)
-    permanent_failure = False
+    stopped: FallbackReason | None = None
     for page, options in zip(pages, candidates, strict=True):
         number = page.tokens.page.page_no
         if number in skip_pages:
             continue
         if not page.has_text:
-            yield _page_result(page, options, None, "none", 0)
+            yield _page_result(page, options, None, "none", 0, stopped)
             continue
         avoid = avoid_ids.get(number, set())
         gate, attempts = None, 0
-        if ask_llm_for is not None and not permanent_failure:
-            gate, attempts, permanent_failure = await _try_gemini(
+        if ask_llm_for is not None and stopped is None:
+            gate, attempts, stopped = await _try_gemini(
                 page.tokens, options, applied, ask_llm_for("select", number), avoid
             )
         if gate is not None:
-            yield _page_result(page, options, gate, "gemini", attempts)
+            yield _page_result(page, options, gate, "gemini", attempts, stopped)
             continue
         selection = select_rule(page.tokens, options, applied, avoid, stats)
         gate = apply_gate(page.tokens, options, selection, applied)
-        yield _page_result(page, options, gate, "rule", attempts)
+        yield _page_result(page, options, gate, "rule", attempts, stopped)
