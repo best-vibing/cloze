@@ -181,7 +181,8 @@ flowchart TB
 
 - **공개 경로:** 웹 페이지(정적 파일)와 `POST /auth/login`만. 나머지 API와 `/images`는 세션이 필요하고, 없으면 `unauthorized`.
 - **세션 확인:** 쿠키의 서명만 믿지 않는다. 요청마다 사용자가 존재하고 쿠키의 `session_version`이 `users`의 값과 같은지 확인한다. 계정을 지우거나 버전을 올리면 그 계정의 모든 세션이 바로 끊긴다.
-- **CSRF 방어:** 상태를 바꾸는 요청은 POST·DELETE만 쓰고, SameSite=Lax 쿠키에 더해 `Origin` 헤더가 자기 주소인지 확인한다. 요청·응답 모양, 오류 형식과 코드 목록은 [데이터 계약](design/data-contract.md). 채점 규칙과 입력칸 표시는 [채점·입력칸 표시](design/grading-and-overlay.md).
+- **CSRF 방어:** 상태를 바꾸는 요청은 POST·DELETE만 쓰고, SameSite=Lax 쿠키에 더해 `Origin` 헤더가 자기 주소인지 확인한다.
+- **보안 헤더:** 모든 응답(웹 페이지·API·오류)에 CSP(`frame-ancestors 'none'` 포함)·`X-Frame-Options: DENY`·`X-Content-Type-Options: nosniff`·`Referrer-Policy: same-origin`을 붙여 클릭재킹과 MIME 추측을 막는다. 값은 [`cloze/api/app.py`](../cloze/api/app.py)의 `SECURITY_HEADERS`가 기준이다. FastAPI 기본 API 문서(`/docs`·`/redoc`·`/openapi.json`)는 열지 않는다. API 목록은 [API 문서](api.md)가 기준이다. 요청·응답 모양, 오류 형식과 코드 목록은 [데이터 계약](design/data-contract.md). 채점 규칙과 입력칸 표시는 [채점·입력칸 표시](design/grading-and-overlay.md).
 
 ### 3.2 Taskiq 워커
 - 실행: API와 같은 패키지, 별도 컨테이너. 메모리 제한을 건다(PDF 파서 격리).
