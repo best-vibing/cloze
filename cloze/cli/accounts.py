@@ -1,4 +1,4 @@
-"""계정 관리 CLI(ADR-007: 가입 API 없이 팀이 발급한다).
+"""기본 계정 발급 경로인 CLI. 선택형 웹 가입은 ADR-014를 따른다.
 
 uv run python -m cloze.cli.accounts create-user <login_id> --display-name <이름>
 uv run python -m cloze.cli.accounts set-password <login_id>
