@@ -4,6 +4,7 @@
   // 꺼져 있으면 예전처럼 계정은 팀이 CLI로 만든다(계약 2절 계정 관리).
   import { onMount, tick } from "svelte";
   import { ApiError, login, signupAvailable } from "./api.js";
+  import { ACCOUNT, charCount } from "./limits.js";
   import Signup from "./Signup.svelte";
 
   let loginId = $state("");
@@ -15,9 +16,6 @@
   let signingUp = $state(false);
   let first;
   let passwordInput;
-  // 서버가 받는 최대 길이(#125 LoginBody). 넘기면 서버가 invalid_request로 거절하므로 입력에서 먼저 막는다.
-  const MAX_ID = 64;
-  const MAX_PASSWORD = 256;
 
   onMount(() => {
     first.focus();
@@ -40,6 +38,15 @@
     (id ? passwordInput : first).focus();
   }
 
+  // 같은 문구를 다시 넣으면 DOM이 바뀌지 않아 낭독되지 않으므로, 한 번 비운 뒤 넣는다.
+  async function show(message) {
+    problem = "";
+    notice = "";
+    await tick();
+    problem = message;
+    first.focus();
+  }
+
   async function submit(event) {
     event.preventDefault();
     if (busy) return;
@@ -47,11 +54,14 @@
     // 공백만 넣으면 required는 통과하지만 뗀 뒤 빈 아이디가 되므로, 서버에 보내지 않고 여기서 알린다.
     const id = loginId.trim();
     if (!id) {
-      // 같은 문구를 다시 넣으면 DOM이 바뀌지 않아 낭독되지 않으므로, 한 번 비운 뒤 넣는다.
-      problem = "";
-      await tick();
-      problem = "아이디를 입력해 주세요.";
-      first.focus();
+      await show("아이디를 입력해 주세요.");
+      return;
+    }
+    // 서버 한도(LoginBody)를 넘으면 그런 계정은 있을 수 없다. 서버는 invalid_request로 거절하므로 보내지 않고,
+    // 틀린 아이디·비밀번호와 같은 문장을 쓴다(어느 쪽이 틀렸는지 구분하지 않는 서버와 같게).
+    if (charCount(id) > ACCOUNT.maxLoginId || charCount(password) > ACCOUNT.maxPassword) {
+      password = "";
+      await show("아이디 또는 비밀번호가 맞지 않아요.");
       return;
     }
     busy = true;
@@ -90,7 +100,6 @@
           bind:this={first}
           bind:value={loginId}
           autocomplete="username"
-          maxlength={MAX_ID}
           required
         />
       </label>
@@ -101,7 +110,6 @@
           type="password"
           bind:value={password}
           autocomplete="current-password"
-          maxlength={MAX_PASSWORD}
           required
         />
       </label>

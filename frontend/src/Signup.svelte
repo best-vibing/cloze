@@ -4,16 +4,10 @@
   // 가입 응답은 세션을 주지 않아서, 성공하면 같은 아이디·비밀번호로 바로 로그인한다.
   import { onMount, tick } from "svelte";
   import { ApiError, login, signup } from "./api.js";
+  import { ACCOUNT, charCount } from "./limits.js";
 
   /** @type {{ onback: (loginId?: string, notice?: string) => void }} */
   let { onback } = $props();
-
-  const ID_PATTERN = /^[a-zA-Z0-9_-]{3,64}$/;
-  const MAX_NAME = 64;
-  const MIN_PASSWORD = 8;
-  const MAX_PASSWORD = 256;
-  // 서버(Python)는 글자 수를 코드 포인트로 센다. JS의 length는 이모지를 2로 세므로 펼쳐서 센다.
-  const count = (text) => [...text].length;
 
   let loginId = $state("");
   let displayName = $state("");
@@ -35,13 +29,15 @@
 
   /** 보내기 전에 거를 문제. 없으면 null. */
   function check(id, name) {
-    if (!ID_PATTERN.test(id)) {
+    if (!ACCOUNT.idPattern.test(id)) {
       return ["아이디는 영문, 숫자, 밑줄(_), 하이픈(-)으로 3~64자 입력해 주세요.", idInput];
     }
-    if (!name || count(name) > MAX_NAME) return ["이름을 1~64자로 입력해 주세요.", nameInput];
-    const length = count(password);
-    if (length < MIN_PASSWORD || length > MAX_PASSWORD) {
-      return ["비밀번호는 8자 이상으로 입력해 주세요.", passwordInput];
+    if (!name || charCount(name) > ACCOUNT.maxName) {
+      return ["이름을 1~64자로 입력해 주세요.", nameInput];
+    }
+    const length = charCount(password);
+    if (length < ACCOUNT.minPassword || length > ACCOUNT.maxPassword) {
+      return ["비밀번호는 8~256자로 입력해 주세요.", passwordInput];
     }
     if (password !== confirmation) return ["비밀번호 확인이 맞지 않아요.", confirmInput];
     return null;
@@ -104,7 +100,6 @@
       autocomplete="username"
       autocapitalize="none"
       spellcheck="false"
-      maxlength="64"
       aria-describedby="signup-id-rule"
       required
     />
@@ -116,7 +111,6 @@
       bind:this={nameInput}
       bind:value={displayName}
       autocomplete="nickname"
-      maxlength={MAX_NAME}
       required
     />
   </label>
@@ -127,7 +121,6 @@
       type="password"
       bind:value={password}
       autocomplete="new-password"
-      maxlength={MAX_PASSWORD}
       aria-describedby="signup-password-rule"
       required
     />
@@ -140,7 +133,6 @@
       type="password"
       bind:value={confirmation}
       autocomplete="new-password"
-      maxlength={MAX_PASSWORD}
       required
     />
   </label>
