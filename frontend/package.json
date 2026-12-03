@@ -6,6 +6,7 @@
   "description": "cloze 화면(Svelte 5 + Vite). 결정 근거는 docs/decisions/ADR-012",
   "scripts": {
     "dev": "vite",
+    "dev:api": "vite --mode api",
     "build": "vite build",
     "preview": "vite preview"
   },
