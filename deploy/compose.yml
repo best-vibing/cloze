@@ -79,6 +79,18 @@ services:
         condition: service_healthy
     restart: unless-stopped
 
+  # 매시 정각에 정리 작업 쪽지를 넣는다. 실행은 worker가 한다(ADR-011).
+  # 반드시 한 개만 띄운다. 늘리면 같은 시각에 쪽지가 겹쳐 들어간다.
+  scheduler:
+    <<: *app
+    command: ["taskiq", "scheduler", "cloze.worker:scheduler"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
 volumes:
   pgdata:
   redisdata:
