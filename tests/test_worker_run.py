@@ -500,6 +500,23 @@ def test_worker_passes_redis_flag_store_to_gemini(
     _run(test)
 
 
+def test_worker_disposes_engine_when_flag_store_cannot_be_made(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """잘못된 CLOZE_REDIS_URL로 저장소를 못 만들어도 엔진은 닫는다."""
+    import cloze.infra.db as db
+    import cloze.worker as worker
+
+    _worker_settings(monkeypatch, tmp_path, redis_url="not-a-redis-url")
+    engine = MagicMock()
+    engine.dispose = AsyncMock()
+    monkeypatch.setattr(db, "make_engine", lambda settings: engine)
+
+    with pytest.raises(ValueError):
+        asyncio.run(worker.process_set(str(uuid.uuid4())))
+    engine.dispose.assert_awaited_once()
+
+
 def test_flag_in_redis_stops_gemini_for_next_set(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

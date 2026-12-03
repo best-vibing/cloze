@@ -54,11 +54,13 @@ async def process_set(set_id: str) -> None:
         logger.error("세트 ID가 UUID가 아니다: %r", set_id)
         return
     engine = make_engine(_settings)
-    # 한도 플래그는 Redis에 둔다. 세트마다 클라이언트를 새로 만들어도, 다른 워커 프로세스여도
-    # 앞 세트가 세운 하루 한도 플래그를 보고 Gemini를 부르지 않는다(#148). Redis가 멈추면
-    # 플래그가 없는 것으로 보고 Gemini를 부른다(fail-open, 연결은 첫 호출 때 맺는다).
-    quota_flags = RedisQuotaFlagStore.from_url(_settings.redis_url)
+    quota_flags: RedisQuotaFlagStore | None = None
     try:
+        # 한도 플래그는 Redis에 둔다. 세트마다 클라이언트를 새로 만들어도, 다른 워커 프로세스여도
+        # 앞 세트가 세운 하루 한도 플래그를 보고 Gemini를 부르지 않는다(#148). Redis가 멈추면
+        # 플래그가 없는 것으로 보고 Gemini를 부른다(fail-open, 연결은 첫 호출 때 맺는다).
+        # 잘못된 CLOZE_REDIS_URL처럼 여기서 실패해도 엔진은 닫는다.
+        quota_flags = RedisQuotaFlagStore.from_url(_settings.redis_url)
         client = GeminiClient(_settings, quota_flags=quota_flags)  # 실패해도 엔진은 닫는다
         try:
             await run_set(
@@ -71,6 +73,9 @@ async def process_set(set_id: str) -> None:
         finally:
             await client.aclose()
     finally:
-        await quota_flags.aclose()  # 예외를 올리지 않는다
-        await engine.dispose()
+        try:
+            if quota_flags is not None:
+                await quota_flags.aclose()  # 예외를 올리지 않는다
+        finally:
+            await engine.dispose()
     logger.info("세트 %s 끝", set_id)
