@@ -97,6 +97,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(documents.router)
     app.include_router(blank_sets.router)
 
+    @app.get("/health")
+    async def health() -> dict[str, str]:
+        # 프로세스가 요청을 받는지만 본다(DB·Redis는 보지 않는다). compose 상태 확인과
+        # Tailscale Serve·Funnel 접속 확인(#83)에 쓴다.
+        return {"status": "ok"}
+
     if settings.static_dir.is_dir():
         app.mount("/", StaticFiles(directory=settings.static_dir, html=True), name="frontend")
     return app

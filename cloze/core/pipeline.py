@@ -1,14 +1,15 @@
 """Prepare and build the page results consumed by the worker."""
 
+import logging
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
 from PIL.Image import Image
 
-from cloze.core.analyze import PRESETS, AskLLM
+from cloze.core.analyze import PRESETS, AskLLM, CountTokens
 from cloze.core.analyze import analyze_document as analyze_tokens
-from cloze.core.errors import LLMInvalidResponse, LLMPermanentError
+from cloze.core.errors import LLMInvalidResponse, LLMPermanentError, LLMQuotaExhausted
 from cloze.core.extract import extract_tokens
 from cloze.core.extract.render import render_page
 from cloze.core.filter import filter_candidates
@@ -17,6 +18,8 @@ from cloze.core.models import Blank, BlankStyle, PageCandidates, PageTokens, Pol
 from cloze.core.redact import encode_webp, redact
 from cloze.core.select.gemini import AskSelectorLLM, RetryFeedback, select_gemini
 from cloze.core.select.rule import build_doc_stats, select_rule
+
+logger = logging.getLogger(__name__)
 
 
 class UnreadablePDFError(ValueError):
@@ -30,9 +33,12 @@ class PreparedPage:
     has_text: bool
 
 
-def prepare(pdf: bytes) -> list[PreparedPage]:
-    """Extract text and images, leaving low-text pages available for rendering."""
-    pages = extract_tokens(pdf)
+def prepare(pdf: bytes, saved: list[PageTokens] | None = None) -> list[PreparedPage]:
+    """Extract text and images, leaving low-text pages available for rendering.
+
+    saved: 같은 추출 버전으로 저장해 둔 토큰(L2). 있으면 추출을 건너뛰고 이미지만 렌더링한다.
+    """
+    pages = saved if saved is not None else extract_tokens(pdf)
     candidates = filter_candidates(pages, Policy(seed=0))
     readable = [
         _has_readable_text(page, options) for page, options in zip(pages, candidates, strict=True)
@@ -75,8 +81,13 @@ class PageResult:
     gate: GateResult | None
 
 
-async def analyze_document(pages: Sequence[PreparedPage], ask_llm: AskLLM) -> dict[str, str]:
-    return await analyze_tokens([page.tokens.tokens for page in pages], ask_llm)
+async def analyze_document(
+    pages: Sequence[PreparedPage], ask_llm: AskLLM, *, count_tokens: CountTokens | None = None
+) -> dict[str, str]:
+    """Forward the caller's token counter while analyzing already extracted pages."""
+    return await analyze_tokens(
+        [page.tokens.tokens for page in pages], ask_llm, count_tokens=count_tokens
+    )
 
 
 def _resolved_policy(policy: Policy, analysis: Mapping[str, str] | None) -> Policy:
@@ -114,7 +125,8 @@ async def _try_gemini(
             selection = await select_gemini(
                 page, candidates, policy, record_response, avoid=avoid, retry=feedback
             )
-        except LLMPermanentError:
+        except LLMPermanentError as error:
+            _log_permanent_failure(error, page.page.page_no)
             return None, attempts, True
         except LLMInvalidResponse as error:
             reason = str(error)
@@ -126,6 +138,23 @@ async def _try_gemini(
             reason = f"survival_ratio={result.quality['survival_ratio']:.3f}; {', '.join(reasons)}"
         feedback = RetryFeedback(previous_response=dict(previous or {}), reason=reason)
     return None, attempts, False
+
+
+def _log_permanent_failure(error: LLMPermanentError, page_no: int) -> None:
+    """운영 경보 대신 남기는 로그. 세트마다 한 번, Gemini를 그만 부르기로 한 쪽에서 남는다.
+
+    예외 문장은 남기지 않는다. infra는 고정 문장만 넣지만 다른 구현이 응답 본문을 넣을 수 있다.
+    하루 한도는 태평양 시간 자정에 저절로 풀리므로 WARNING,
+    인증·설정 오류는 사람이 고쳐야 하므로 ERROR.
+    """
+    if isinstance(error, LLMQuotaExhausted):
+        logger.warning("Gemini 하루 한도 소진: %d쪽부터 남은 쪽을 규칙 기반으로 만든다", page_no)
+    else:
+        logger.error(
+            "Gemini 영구 오류(%s): %d쪽부터 남은 쪽을 규칙 기반으로 만든다",
+            type(error).__name__,
+            page_no,
+        )
 
 
 def _page_result(

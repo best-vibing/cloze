@@ -1,3 +1,4 @@
+import math
 from collections import Counter
 
 import pytest
@@ -85,6 +86,14 @@ def test_heading_signal_matches_body_occurrence_of_heading_word() -> None:
     assert heading_signal(_token(text="momentum"), stats) == 0.0
 
 
+def test_heading_signal_is_zero_on_heading_sized_token() -> None:
+    # 제목 줄의 토큰 자신은 크기 신호를 이미 받으므로 제목 신호를 또 받지 않는다.
+    stats = DocStats(frequency=Counter(), heading_words=frozenset({"gradient"}), heading_size=24.0)
+    assert heading_signal(_token(text="Gradient", font_size=24.0), stats) == 0.0
+    assert heading_signal(_token(text="Gradient", font_size=23.8), stats) == 0.0  # 추출 오차
+    assert heading_signal(_token(text="gradient", font_size=12.0), stats) == 1.0
+
+
 def test_score_prefers_bold_and_large_over_plain() -> None:
     plain = score_token(_token(), 12.0, EMPTY_STATS)
     bold = score_token(_token(fontname="Helvetica-Bold"), 12.0, EMPTY_STATS)
@@ -105,6 +114,23 @@ def test_heading_words_come_from_largest_lines() -> None:
     title = _token(0, "Gradient", line_id=0, font_size=24.0)
     pages, candidates = _doc([title, *body])
     assert build_doc_stats(pages, candidates).heading_words == frozenset({"gradient"})
+
+
+def test_heading_size_comes_from_largest_lines() -> None:
+    body = [_token(i, f"word{'x' * i}", line_id=i) for i in range(1, 10)]
+    title = _token(0, "Gradient", line_id=0, font_size=24.0)
+    assert build_doc_stats(*_doc([title, *body])).heading_size == 24.0
+
+
+def test_float_noise_above_median_is_not_a_heading() -> None:
+    # 실제 강의 PDF에서 같은 크기로 쓴 본문 줄이 1e-13pt 차이로 중앙값보다 커져,
+    # 본문 줄의 38%가 제목급이 되고 모든 칸의 제목 신호가 1이 됐다.
+    size = 9.959915307233246
+    tokens = [_token(i, f"word{'x' * i}", line_id=i, font_size=size) for i in range(9)]
+    tokens.append(_token(9, "noisy", line_id=9, font_size=size + 1e-13))
+    stats = build_doc_stats(*_doc(tokens))
+    assert stats.heading_words == frozenset()
+    assert stats.heading_size == math.inf
 
 
 def test_uniform_font_has_no_heading_words() -> None:
