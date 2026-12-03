@@ -8,8 +8,10 @@ import secrets
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import AsyncExitStack, contextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime, time, timedelta
 from time import monotonic
 from typing import Any, Literal, NoReturn, Protocol, cast
+from zoneinfo import ZoneInfo
 
 import httpx
 from google import genai
@@ -34,6 +36,55 @@ type AttemptOutcome = Literal["ok", "invalid", "transient", "permanent", "quota"
 # 408·5xx·전송 오류의 최초 포함 시도 횟수. 429는 Settings의 gemini_rate_limit_* 값을 따른다.
 _TRANSIENT_ATTEMPTS = 3
 _RETRY_DELAY = re.compile(r"(\d{1,6}(?:\.\d{1,9})?)s")
+# Gemini 하루 한도는 태평양 시간 자정에 초기화된다(신뢰성 설계 1절의 Rate limits 출처).
+_QUOTA_RESET_ZONE = ZoneInfo("America/Los_Angeles")
+
+
+class QuotaFlagStore(Protocol):
+    """한도 소진 플래그 저장소. 같은 저장소를 받은 클라이언트끼리 플래그를 함께 본다.
+
+    키는 생성 모델 이름이다. 하루 한도는 프로젝트·모델마다 세기 때문이다.
+    구현은 예외를 올리지 않는다. 조회에 실패하면 None을 돌려주고, 설정 실패는 스스로 기록한다.
+    저장소가 멈추면 Gemini를 평소처럼 부르는 쪽(지금과 같은 동작)으로 돌아가게 하려는 것이다.
+    """
+
+    async def get_until(self, key: str) -> datetime | None:
+        """플래그의 만료 시각(UTC)을 돌려준다. 없으면 None. 이미 지난 시각이어도 된다."""
+        ...
+
+    async def set_until(self, key: str, until: datetime) -> None:
+        """만료 시각과 함께 플래그를 세운다. 이미 더 늦은 만료가 있으면 줄이지 않는다."""
+        ...
+
+
+class MemoryQuotaFlagStore:
+    """프로세스 메모리 저장소. CLI·테스트용이며 프로세스가 끝나면 사라진다."""
+
+    def __init__(self) -> None:
+        self._until: dict[str, datetime] = {}
+
+    async def get_until(self, key: str) -> datetime | None:
+        """저장한 만료 시각을 돌려준다. 지난 값도 지우지 않는다(비교는 클라이언트가 한다)."""
+        return self._until.get(key)
+
+    async def set_until(self, key: str, until: datetime) -> None:
+        """두 만료 중 늦은 쪽을 남긴다."""
+        current = self._until.get(key)
+        self._until[key] = until if current is None else max(current, until)
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _next_quota_reset(now: datetime) -> datetime:
+    """now 다음의 태평양 시간 자정을 UTC로 돌려준다. 서머타임 전환일에도 현지 00:00이다.
+
+    미국 서머타임은 현지 2시에 바뀌므로 자정은 언제나 한 번만 있다.
+    """
+    local = now.astimezone(_QUOTA_RESET_ZONE)
+    midnight = datetime.combine(local.date() + timedelta(days=1), time(), _QUOTA_RESET_ZONE)
+    return midnight.astimezone(UTC)
 
 
 @dataclass(frozen=True)
@@ -193,6 +244,18 @@ class _RateLimited(LLMTransientError):
         self.per_minute = per_minute
 
 
+class _QuotaExhausted(LLMQuotaExhausted):
+    """플래그 만료를 정하려고 한도 소진의 근거를 들고 다닌다. 밖에서는 LLMQuotaExhausted다.
+
+    confirmed_daily=True는 응답이 하루 한도(PerDay)라고 밝힌 429,
+    False는 어느 한도인지 모르는 429가 대기 상한까지 계속된 경우다.
+    """
+
+    def __init__(self, message: str, *, confirmed_daily: bool) -> None:
+        super().__init__(message)
+        self.confirmed_daily = confirmed_daily
+
+
 def _error_details(error: errors.APIError) -> list[dict[str, Any]]:
     """SDK가 보관한 응답 JSON에서 google.rpc 상세 목록만 꺼낸다. 모양이 다르면 빈 목록."""
     body = error.details.get("error") if isinstance(error.details, dict) else None
@@ -231,7 +294,7 @@ def _classify_rate_limit(error: errors.APIError) -> Exception:
     details = _error_details(error)
     quota_ids = _quota_ids(details)
     if any("PerDay" in quota for quota in quota_ids):
-        return LLMQuotaExhausted("Gemini daily request quota exhausted")
+        return _QuotaExhausted("Gemini daily request quota exhausted", confirmed_daily=True)
     per_minute = any("PerMinute" in quota for quota in quota_ids)
     return _RateLimited(_retry_after(details), per_minute)
 
@@ -404,7 +467,7 @@ def _rate_limit_exhausted(failure: _RateLimited, attempts: int) -> Exception:
     """기다릴 수 있는 만큼 기다린 뒤의 429. 분당 한도라고 밝힌 것만 일시적 오류로 남긴다."""
     if failure.per_minute:
         return LLMTransientError(f"Gemini rate limit persisted after {attempts} attempts")
-    return LLMQuotaExhausted("Gemini request quota appears exhausted")
+    return _QuotaExhausted("Gemini request quota appears exhausted", confirmed_daily=False)
 
 
 def _check_input(prompt: str, image: Image | None) -> None:
@@ -423,14 +486,33 @@ class GeminiClient:
     전송 중 같은 Task의 aclose 호출은 영구 오류로 거절한다. 전송이 별도 종료 Task를
     만들고 기다리는 간접 순환은 탐지하지 못하므로 종료는 애플리케이션 수명 코드에서 한다.
     종료는 활성 전송만 기다린다. 백오프·슬롯 대기 요청은 다음 진입에서 closed로 실패한다.
+    한도 소진으로 끝난 생성 요청은 quota_flags에 플래그를 세우고, 만료 전의 ask_llm은
+    전송 없이 LLMQuotaExhausted로 끝난다.
     """
 
     def __init__(
-        self, settings: Settings | None = None, *, transport: GeminiTransport | None = None
+        self,
+        settings: Settings | None = None,
+        *,
+        transport: GeminiTransport | None = None,
+        quota_flags: QuotaFlagStore | None = None,
+        clock: Callable[[], datetime] | None = None,
     ) -> None:
-        """설정과 선택적 테스트 전송을 보관한다. 키는 아직 검사하지 않는다."""
+        """설정과 선택적 테스트 전송을 보관한다. 키는 아직 검사하지 않는다.
+
+        Args:
+            settings: 설정. 생략하면 환경 변수에서 읽는다.
+            transport: 테스트 전송. 생략하면 첫 요청 때 SDK 전송을 만든다.
+            quota_flags: 한도 소진 플래그 저장소. 생략하면 이 인스턴스만 쓰는 메모리 저장소다.
+                여러 클라이언트·프로세스가 플래그를 함께 보려면 같은 저장소를 넘긴다.
+            clock: 시간대가 있는 현재 시각을 돌려주는 함수. 테스트가 시계를 고정할 때 쓴다.
+        """
         self._settings = settings if settings is not None else Settings()
         self._transport = transport
+        self._quota_flags: QuotaFlagStore = (
+            quota_flags if quota_flags is not None else MemoryQuotaFlagStore()
+        )
+        self._clock = clock if clock is not None else _utc_now
         self._max_concurrency = self._settings.gemini_max_concurrency
         self._semaphore = asyncio.Semaphore(self._max_concurrency)
         self._close_lock = asyncio.Lock()
@@ -518,6 +600,46 @@ class GeminiClient:
         validator: validators.Draft202012Validator,
         on_attempt: Callable[[LLMAttempt], None] | None,
     ) -> JSONObject:
+        """일시적 오류만 재시도한다. 한도 소진으로 끝나면 플래그를 세운다.
+
+        한도 소진 예외가 클라이언트 밖으로 나가는 길은 여기뿐이라 플래그도 여기서만 세운다.
+        분류 함수(_classify_rate_limit, _rate_limit_exhausted)는 예외를 만들기만 한다.
+        """
+        try:
+            return await self._request_with_retry(operation, validator, on_attempt)
+        except _QuotaExhausted as error:
+            await self._set_quota_flag(error)
+            raise
+
+    async def _set_quota_flag(self, error: _QuotaExhausted) -> None:
+        """하루 한도는 다음 태평양 시간 자정까지, 모르는 429는 설정의 짧은 시간만 막는다."""
+        now = self._clock()
+        if error.confirmed_daily:
+            until = _next_quota_reset(now)
+        else:
+            until = now + timedelta(seconds=self._settings.gemini_unknown_quota_block_s)
+        await self._quota_flags.set_until(self._settings.gemini_model, until)
+
+    async def _quota_flag_is_set(self) -> bool:
+        until = await self._quota_flags.get_until(self._settings.gemini_model)
+        return until is not None and self._clock() < until
+
+    async def _raise_if_quota_flag_set(self) -> None:
+        """플래그가 살아 있으면 전송 없이 일반 LLMQuotaExhausted를 올린다.
+
+        _QuotaExhausted가 아니므로 _request가 플래그를 다시 세우지 않는다. 종료된 클라이언트는
+        플래그와 상관없이 다음 전송에서 closed 오류로 끝난다.
+        """
+        if not self._closed and await self._quota_flag_is_set():
+            # 실제 요청이 아니므로 on_attempt(llm_calls 기록)를 부르지 않는다.
+            raise LLMQuotaExhausted("Gemini quota flag is set until it expires")
+
+    async def _request_with_retry(
+        self,
+        operation: Callable[[GeminiTransport], Awaitable[GeminiResponse | str]],
+        validator: validators.Draft202012Validator,
+        on_attempt: Callable[[LLMAttempt], None] | None,
+    ) -> JSONObject:
         """일시적 오류만 재시도한다. 횟수와 대기는 _RetryBudget이 정한다."""
         budget = _RetryBudget(self._settings)
         attempt = 0
@@ -533,6 +655,8 @@ class GeminiClient:
                     raise failure
                 return cast(JSONObject, result)
             await budget.wait_or_raise(failure)
+            # 기다리는 동안 다른 요청이 플래그를 세웠을 수 있다. 다시 보내기 전에 한 번 더 본다.
+            await self._raise_if_quota_flag_set()
 
     async def ask_llm(
         self,
@@ -560,7 +684,9 @@ class GeminiClient:
         Raises:
             LLMPermanentError: 키, 입력 또는 설정이 잘못되었거나 종료된 경우.
             LLMQuotaExhausted: 하루 한도 429이거나, 어느 한도인지 모르는 429가 대기 뒤에도
-                계속된 경우. LLMPermanentError의 하위 타입이다.
+                계속된 경우. 앞선 호출이 세운 한도 플래그가 아직 만료되지 않았으면 전송과
+                on_attempt 호출 없이 바로 올린다. 재시도 대기 중에 다른 요청이 플래그를
+                세운 경우도 다시 보내지 않고 올린다. LLMPermanentError의 하위 타입이다.
             LLMTransientError: 408·5xx·전송 오류가 세 번, 또는 분당 한도 429가
                 Settings의 횟수·대기 상한까지 지속된 경우.
             LLMInvalidResponse: 응답 파싱 또는 검증이 실패한 경우.
@@ -568,6 +694,7 @@ class GeminiClient:
         try:
             _check_input(prompt, image)
             validator = _validator(schema)
+            await self._raise_if_quota_flag_set()
 
             async def operation(transport: GeminiTransport) -> GeminiResponse | str:
                 if seed is None and temperature is None:

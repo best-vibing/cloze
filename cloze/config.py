@@ -20,6 +20,9 @@ class Settings(BaseSettings):
     gemini_rate_limit_attempts: int = Field(default=5, ge=1)
     gemini_rate_limit_base_s: float = Field(default=4.0, gt=0, allow_inf_nan=False)
     gemini_rate_limit_max_wait_s: float = Field(default=120.0, ge=0, allow_inf_nan=False)
+    # 어느 한도인지 모르는 429가 대기 상한까지 계속됐을 때 Gemini를 부르지 않는 시간.
+    # 하루 한도로 확인된 429는 다음 태평양 시간 자정까지 막는다(신뢰성 설계 1절). 15분은 [가설].
+    gemini_unknown_quota_block_s: float = Field(default=900.0, gt=0, allow_inf_nan=False)
     # 기준 PDF 세트 위치. 저작권 때문에 레포에 두지 않고, 없으면 해당 테스트를 건너뛴다.
     samples_dir: Path | None = None
     # 기본값은 로컬 개발용(docker-compose.yml의 postgres·redis). 운영 주소는 .env로 넣는다.

@@ -7,6 +7,7 @@ import asyncio
 import os
 import uuid
 from collections.abc import Awaitable, Callable
+from typing import get_args
 
 import pytest
 from sqlalchemy import text
@@ -14,8 +15,14 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from cloze.config import load_settings
+from cloze.core.pipeline import FallbackReason
 from cloze.infra.db import make_engine, make_sessionmaker
-from cloze.infra.db.blank_sets import BlankSetRow, create_or_get_blank_set, find_by_idempotency_key
+from cloze.infra.db.blank_sets import (
+    FALLBACK_REASONS,
+    BlankSetRow,
+    create_or_get_blank_set,
+    find_by_idempotency_key,
+)
 from cloze.infra.db.blanks import BlankRow
 
 type Sessions = async_sessionmaker[AsyncSession]
@@ -85,6 +92,26 @@ def test_status_outside_contract_is_rejected(insert_blank_set: InsertSet) -> Non
             assert row is not None
             row.status = "complete"  # 계약에 없는 이름
             with pytest.raises(IntegrityError, match="ck_blank_sets_status"):
+                await session.flush()
+
+    _run(test)
+
+
+def test_fallback_reason_accepts_only_contract_values(insert_blank_set: InsertSet) -> None:
+    # 파이프라인이 내는 값(FallbackReason)과 DB가 받는 값이 같다.
+    assert FALLBACK_REASONS == get_args(FallbackReason.__value__)
+
+    async def test(sessions: Sessions) -> None:
+        async with sessions() as session:
+            row = await session.get(BlankSetRow, await insert_blank_set(session))
+            assert row is not None
+            await session.refresh(row)
+            assert row.fallback_reason is None  # 새 세트는 null
+            for value in FALLBACK_REASONS:
+                row.fallback_reason = value
+                await session.flush()
+            row.fallback_reason = "quota"  # 계약에 없는 값
+            with pytest.raises(IntegrityError, match="ck_blank_sets_fallback_reason"):
                 await session.flush()
 
     _run(test)

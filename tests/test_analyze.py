@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,6 +13,7 @@ import pytest
 
 from cloze.config import Settings
 from cloze.core.analyze import (
+    CALL_FAILED_REASON,
     DOC_TYPES,
     MAX_ANALYSIS_INPUT_CHARS,
     MAX_ANALYSIS_INPUT_TOKENS,
@@ -23,7 +25,12 @@ from cloze.core.analyze import (
     limit_analysis_input,
     select_representative_pages,
 )
-from cloze.core.errors import LLMInvalidResponse, LLMPermanentError, LLMTransientError
+from cloze.core.errors import (
+    LLMInvalidResponse,
+    LLMPermanentError,
+    LLMQuotaExhausted,
+    LLMTransientError,
+)
 from cloze.core.extract import extract_tokens
 from cloze.infra.gemini import GeminiClient
 
@@ -244,6 +251,49 @@ def test_known_analysis_errors_fall_back_without_retry(error: Exception) -> None
     assert result["source"] == "default" and result["preset"] == "concept"
     assert "sensitive" not in result["reason"]
     assert len(fake.calls) == 1
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        LLMInvalidResponse("sensitive"),
+        LLMTransientError("sensitive"),
+        LLMPermanentError("sensitive"),
+        LLMQuotaExhausted("sensitive"),
+        TimeoutError("sensitive"),
+    ],
+)
+def test_call_failure_reason_hides_exception_type(
+    caplog: pytest.LogCaptureFixture, error: Exception
+) -> None:
+    """사용자에게 나가는 reason(preset_reason)은 고정 문장이고, 예외 종류는 로그에만 남는다."""
+    with caplog.at_level(logging.WARNING, logger="cloze.core.analyze"):
+        result = asyncio.run(analyze_document(_analysis_pages(), _FakeLLM(error)))
+    assert result["reason"] == CALL_FAILED_REASON
+    assert "LLM" not in result["reason"] and "Error" not in result["reason"]
+    (record,) = [r for r in caplog.records if r.name == "cloze.core.analyze"]
+    expected = "한도 소진" if isinstance(error, LLMQuotaExhausted) else type(error).__name__
+    assert expected in record.getMessage()
+    assert "sensitive" not in caplog.text
+
+
+def test_invalid_analysis_response_reason_is_fixed_and_detail_is_logged(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """허용값 밖 응답도 사용자에게는 고정 문장이고, 형식 오류라는 내용은 로그에만 남는다."""
+    response = {"doc_type": "없는 종류", "preset": "concept", "reason": "sensitive"}
+    with caplog.at_level(logging.WARNING, logger="cloze.core.analyze"):
+        result = asyncio.run(analyze_document(_analysis_pages(), _FakeLLM(response)))
+    assert result == {
+        "doc_type": "기타",
+        "preset": "concept",
+        "reason": CALL_FAILED_REASON,
+        "source": "default",
+    }
+    (record,) = [r for r in caplog.records if r.name == "cloze.core.analyze"]
+    assert record.levelno == logging.WARNING
+    assert "응답 형식 또는 허용값 오류" in record.getMessage()
+    assert "sensitive" not in caplog.text
 
 
 @pytest.mark.parametrize("error", [RuntimeError("bug"), asyncio.CancelledError()])

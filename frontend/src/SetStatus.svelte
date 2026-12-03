@@ -5,6 +5,7 @@
   import { onMount, tick } from "svelte";
   import {
     ApiError,
+    LOGGED_IN,
     getBlankSet,
     listAttempts,
     remakeBlankSet,
@@ -14,19 +15,17 @@
   import AttemptHistory from "./AttemptHistory.svelte";
   import BlankPage from "./BlankPage.svelte";
   import { blockedByIme, trackComposition } from "./ime.js";
-  import { actionErrorMessage, canResend, fallbackMessage } from "./messages.js";
+  import {
+    STATUS_LABEL,
+    actionErrorMessage,
+    canResend,
+    fallbackMessage,
+    lookupErrorMessage,
+  } from "./messages.js";
 
   let { setId } = $props();
 
   const POLL_MS = 2000;
-  const LABEL = {
-    queued: "순서를 기다리는 중",
-    running: "빈칸을 만드는 중",
-    done: "완료",
-    partial: "일부 쪽만 완료",
-    failed: "만들지 못했어요",
-  };
-  const NETWORK = "연결에 문제가 있어요. 잠시 후 다시 시도해 주세요.";
 
   let blankSet = $state(null);
   let problem = $state("");
@@ -34,6 +33,7 @@
   let hint = $state("");
   let broken = $state({}); // page_no → true: 새 주소로도 그림을 못 불러온 쪽
 
+  const isUnauthorized = (e) => e instanceof ApiError && e.code === "unauthorized";
   const isRunning = (set) => ["queued", "running"].includes(set.status);
   const finished = $derived(blankSet && !isRunning(blankSet));
   const pages = $derived(
@@ -52,6 +52,7 @@
     let timer;
     // 요청을 기다리는 동안 화면이 사라지면, 응답이 온 뒤 타이머를 다시 걸지 않는다.
     let stopped = false;
+    let halted = false; // 401·404를 받아 조회를 멈췄는가
     async function poll() {
       try {
         blankSet = await getBlankSet(setId);
@@ -62,15 +63,35 @@
         }
       } catch (e) {
         // 서버 문장(message)은 텍스트로만 넣는다. Svelte {…}는 HTML로 해석하지 않는다.
-        problem = e instanceof ApiError ? e.message : NETWORK;
-        if (e instanceof ApiError && e.status < 500) return; // 401·404는 다시 물어봐도 같다
+        problem = lookupErrorMessage(e);
+        // 401·404는 다시 물어봐도 같으니 멈춘다. 401이면 로그인한 뒤 resume()이 다시 시작한다.
+        if (e instanceof ApiError && e.status < 500) {
+          halted = true;
+          return;
+        }
       }
       if (!stopped) timer = setTimeout(poll, POLL_MS);
     }
     poll();
+    // 로그인한 뒤: 멈춘 조회는 다시 시작하고(돌고 있는 조회는 그대로 둔다), 로그인이 필요해 실패한 버튼 동작의
+    // 문구는 지운다. 그 동작(제출·정답 보기·다시 만들기)은 사용자가 다시 누른다. 입력한 답은 그대로 남아 있다.
+    // 연결이 끊겨 실패한 동작의 문구는 로그인과 상관없으니 남긴다.
+    function resume() {
+      if (actionLoginBlocked) {
+        actionProblem = "";
+        actionLoginBlocked = false;
+      }
+      if (imagesHalted) resumeImages();
+      if (attemptsHalted) loadAttempts();
+      if (!halted) return;
+      halted = false;
+      poll();
+    }
+    window.addEventListener(LOGGED_IN, resume);
     return () => {
       stopped = true;
       clearTimeout(timer);
+      window.removeEventListener(LOGGED_IN, resume);
     };
   });
 
@@ -79,6 +100,8 @@
   // 그 주소로도 실패하면 그 쪽에 오류를 보인다. 성공하면 표시를 지워, 나중에 또 만료돼도 다시 받을 수 있다.
   const retried = new Set(); // 새 주소를 받은 뒤 아직 성공하지 못한 쪽
   let refreshing = null; // 진행 중인 재조회. 여러 쪽이 한꺼번에 실패해도 한 번만 묻는다.
+  // 재조회가 401로 막혔는가. 세트 조회(poll)는 끝난 세트면 이미 멈춰 있어서, 로그인한 뒤 이 표시로 재조회를 다시 한다.
+  let imagesHalted = false;
 
   function onimageload(pageNo) {
     retried.delete(pageNo);
@@ -109,7 +132,8 @@
         if (!isRunning(set)) blankSet = set;
         problem = "";
       } catch (e) {
-        problem = e instanceof ApiError ? e.message : NETWORK;
+        problem = lookupErrorMessage(e);
+        imagesHalted = isUnauthorized(e);
       }
       // 주소가 그대로이거나 쪽이 사라졌으면 <img>가 다시 받지 않으므로, 기다리지 않고 바로 오류로 보인다.
       for (const pageNo of retried) {
@@ -118,6 +142,13 @@
       }
       refreshing = null;
     })();
+  }
+
+  /** 로그인한 뒤, 401로 막힌 재조회를 한 번 다시 한다. 그 사이 오류로 표시한 쪽도 다시 그려 본다. */
+  function resumeImages() {
+    imagesHalted = false;
+    for (const pageNo of retried) delete broken[pageNo];
+    refreshImages();
   }
 
   /** Enter는 다음 칸, Shift+Enter는 이전 칸. Tab은 브라우저가 DOM 순서(= order)로 옮긴다. 조합 중 Enter·Tab은 막는다. */
@@ -142,6 +173,12 @@
   let busy = $state(""); // "submit" · "reveal" · "remake": 요청을 기다리는 중. 두 번 눌러 두 번 보내지 않게 막는다
   let asking = $state(false); // 빈 칸이 있어 "그대로 제출할까요?"를 묻는 중
   let actionProblem = $state("");
+  let actionLoginBlocked = false; // 지금 보이는 actionProblem이 로그인이 풀려 거절된 것인가
+
+  function failAction(e) {
+    actionProblem = actionErrorMessage(e);
+    actionLoginBlocked = isUnauthorized(e);
+  }
 
   // 그림을 못 불러온 쪽의 칸도 보낸다. 입력값은 values에 남아 있고, 빠지면 서버가 그 칸을 틀림으로 센다.
   const blankIds = $derived(pages.flatMap((p) => p.blanks.map((b) => b.blank_id)));
@@ -168,7 +205,7 @@
       loadAttempts();
     } catch (e) {
       // 응답이 끊겼으면 서버는 시도를 저장했을 수 있다. 다시 내면 시도가 하나 더 쌓일 뿐 점수는 같다.
-      actionProblem = actionErrorMessage(e);
+      failAction(e);
     } finally {
       busy = "";
     }
@@ -185,7 +222,7 @@
       showAnswers = true;
       loadAttempts();
     } catch (e) {
-      actionProblem = actionErrorMessage(e);
+      failAction(e);
     } finally {
       busy = "";
     }
@@ -210,13 +247,16 @@
   /** 끝난 세트를 처음 받았을 때와 제출·정답 공개 뒤에 다시 읽는다. 실패해도 풀이는 계속할 수 있어 조용히 둔다. */
   // 제출 뒤와 정답 공개 뒤의 요청이 겹치면 늦게 보낸 쪽의 응답만 쓴다(먼저 보낸 응답이 늦게 와도 덮지 않게).
   let attemptsRequest = 0;
+  let attemptsHalted = false; // 목록 읽기가 401로 막혔는가. 로그인한 뒤 resume()이 다시 읽는다
   async function loadAttempts() {
     const mine = ++attemptsRequest;
+    attemptsHalted = false;
     try {
       const list = await listAttempts(setId);
       if (mine === attemptsRequest) attempts = list;
-    } catch {
+    } catch (e) {
       // 목록은 보조 정보라 풀이를 막지 않는다. 다음 제출·정답 공개 뒤에 다시 읽는다.
+      if (mine === attemptsRequest) attemptsHalted = isUnauthorized(e);
     }
   }
 
@@ -257,7 +297,7 @@
       remakeKey = null;
       location.hash = `#/sets/${blank_set_id}`;
     } catch (e) {
-      actionProblem = actionErrorMessage(e);
+      failAction(e);
       if (!canResend(e)) remakeKey = null;
     } finally {
       busy = "";
@@ -271,7 +311,7 @@
   <p class="problem" role="alert">{problem}</p>
   {#if blankSet}
     <section aria-live="polite">
-      <p><strong>{LABEL[blankSet.status] ?? blankSet.status}</strong></p>
+      <p><strong>{STATUS_LABEL[blankSet.status] ?? blankSet.status}</strong></p>
       {#if !finished}
         <progress max={blankSet.progress.total} value={blankSet.progress.done}></progress>
         <span>처리 {blankSet.progress.done} / {blankSet.progress.total}쪽</span>

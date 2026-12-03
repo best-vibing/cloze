@@ -20,7 +20,14 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from cloze.core.analyze import PRESETS
 from cloze.core.extract import EXTRACT_VERSION
 from cloze.core.models import PageTokens, Policy
-from cloze.core.pipeline import PageResult, PreparedPage, UnreadablePDFError, build, prepare
+from cloze.core.pipeline import (
+    FallbackReason,
+    PageResult,
+    PreparedPage,
+    UnreadablePDFError,
+    build,
+    prepare,
+)
 from cloze.core.pipeline import analyze_document as analyze
 from cloze.core.redact import encode_webp
 from cloze.core.select.gemini import PROMPT_VERSION
@@ -188,10 +195,27 @@ async def _commit_page(
             await session.commit()
             return False
         await _save_page(session, storage, set_id, document_id, result, page)
+        if result.fallback_reason is not None:
+            await _save_fallback_reason(session, set_id, result.fallback_reason)
         session.add_all(calls)
         await session.commit()
     calls.clear()  # 커밋이 실패하면 finally의 _save_calls가 다시 저장한다
     return True
+
+
+async def _save_fallback_reason(
+    session: AsyncSession, set_id: uuid.UUID, reason: FallbackReason
+) -> None:
+    """세트에서 처음 정해진 이유만 남긴다. 같은 실행 안에서도, 재실행·겹친 실행에서도 바꾸지 않는다.
+
+    재실행은 끝난 쪽을 건너뛰므로 그 쪽의 이유를 다시 알 수 없다. 지우고 새로 정하면 앞 실행이
+    규칙 기반으로 만든 쪽이 세트에 남아 있는데도 null이 될 수 있다(#148).
+    """
+    await session.execute(
+        update(BlankSetRow)
+        .where(BlankSetRow.id == set_id, BlankSetRow.fallback_reason.is_(None))
+        .values(fallback_reason=reason)
+    )
 
 
 async def _save_analysis(

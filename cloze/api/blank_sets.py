@@ -91,6 +91,9 @@ class BlankSetOut(BaseModel):
     preset_requested: str
     preset_applied: str | None
     preset_reason: str | None
+    # Gemini를 그만 부르고 규칙 기반으로 만든 쪽이 있으면 그 이유(#148). 모든 상태에 넣고, 없으면
+    # null이다. 화면 문구는 프론트가 코드별로 정한다. 값은 DB CHECK 제약(blank_sets)과 같다.
+    fallback_reason: Literal["llm_quota", "llm_unavailable"] | None
     pages: list[PageOut]
     error: SetErrorOut | None = None
 
@@ -179,6 +182,7 @@ async def get_blank_set(set_id: str, request: Request, user: User, db: Db) -> Bl
         preset_requested=blank_set.preset_requested,
         preset_applied=blank_set.preset_applied,
         preset_reason=_preset_reason(blank_set),
+        fallback_reason=blank_set.fallback_reason,  # type: ignore[arg-type]  # DB CHECK 제약
         pages=pages,
         error=_error(blank_set) if blank_set.status == "failed" else None,
     )
