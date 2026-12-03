@@ -33,11 +33,23 @@ export function canResend(error) {
   return error.status >= 500 && error.code !== "service_limit_exceeded";
 }
 
+// not_found(계약 3절)는 없는 주소, 남의 세트, 지운 자료, 등록에 실패해 서버가 지운 세트(#142)가 모두 같은 코드다.
+// 서버 문장("찾을 수 없어요.")만으로는 다음에 할 일을 알 수 없어 화면이 다시 올리라고 안내한다.
+// 같은 세트를 다시 물어봐도 같으므로 "다시 눌러 주세요"는 붙이지 않는다.
+const NOT_FOUND = "이 빈칸을 찾을 수 없어요. 자료가 지워졌을 수 있어요. 처음 화면에서 PDF를 다시 올려 주세요.";
+
 /** 요청 오류 → 화면 문장. 응답을 받지 못했으면 again(다시 할 일)을 붙이고, 서버가 거절했으면 서버 문장을 쓴다. */
 function requestErrorMessage(error, again) {
   if (!(error instanceof ApiError)) return `연결이 끊겨 결과를 받지 못했어요. ${again}`;
   if (canResend(error)) return `서버에서 결과를 받지 못했어요. ${again}`;
+  if (error.code === "not_found") return NOT_FOUND;
   return error.message;
+}
+
+/** 세트 조회(풀이 화면을 열 때·이미지 주소를 새로 받을 때) 오류 → 화면 문장. 버튼 동작과 달리 사용자가 다시 누를 것이 없다. */
+export function lookupErrorMessage(error) {
+  if (!(error instanceof ApiError)) return "연결에 문제가 있어요. 잠시 후 다시 시도해 주세요.";
+  return error.code === "not_found" ? NOT_FOUND : error.message;
 }
 
 /** 업로드 오류 → 화면 문장. */
