@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import time
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
@@ -175,6 +176,48 @@ def test_build_selection_paths(outcomes: list[object], expected: str, attempts: 
     assert result.image_webp.startswith(b"RIFF")
     if attempts == 2:
         assert "재시도" in ask.await_args_list[1].args[0]
+
+
+@pytest.mark.parametrize("name", ["redact", "encode_webp", "select_rule"])
+def test_build_keeps_event_loop_running_during_cpu_work(
+    name: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """쪽별 CPU 작업이 이벤트 루프를 막으면 같은 루프의 다른 코루틴(여기서는 시계)이 멈춘다."""
+    original = getattr(pipeline, name)
+
+    def slow(*args: object, **kwargs: object) -> object:
+        time.sleep(0.1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(pipeline, name, slow)
+    ticks = 0
+
+    async def ticker() -> None:
+        nonlocal ticks
+        while True:
+            await asyncio.sleep(0.01)
+            ticks += 1
+
+    async def run() -> list[pipeline.PageResult]:
+        task = asyncio.create_task(ticker())
+        try:
+            return [
+                result
+                async for result in pipeline.build(
+                    [prepared_page(1)],
+                    Policy(preset="concept", seed=2, density=50),
+                    None,
+                    skip_pages=set(),
+                    analysis=None,
+                    avoid_ids={},
+                )
+            ]
+        finally:
+            task.cancel()
+
+    (result,) = asyncio.run(run())
+    assert result.image_webp.startswith(b"RIFF")
+    assert ticks >= 5
 
 
 @pytest.mark.parametrize("failure", [LLMPermanentError, LLMQuotaExhausted])

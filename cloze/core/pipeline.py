@@ -1,5 +1,6 @@
 """Prepare and build the page results consumed by the worker."""
 
+import asyncio
 import logging
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -206,7 +207,11 @@ async def build(
     analysis: Mapping[str, str] | None,
     avoid_ids: dict[int, set[int]],
 ) -> AsyncIterator[PageResult]:
-    """Yield each finished page. Transient failures are left to the worker."""
+    """Yield each finished page. Transient failures are left to the worker.
+
+    쪽마다 도는 CPU 작업(선택·가리기·인코딩)은 스레드에서 해서 이벤트 루프를 막지 않는다.
+    쪽은 하나씩 처리하므로 같은 이미지·토큰을 두 스레드가 동시에 쓰지 않는다.
+    """
     applied = _resolved_policy(policy, analysis)
     tokens = [page.tokens for page in pages]
     candidates = filter_candidates(tokens, applied)
@@ -217,7 +222,7 @@ async def build(
         if number in skip_pages:
             continue
         if not page.has_text:
-            yield _page_result(page, options, None, "none", 0)
+            yield await asyncio.to_thread(_page_result, page, options, None, "none", 0)
             continue
         avoid = avoid_ids.get(number, set())
         gate, attempts = None, 0
@@ -226,8 +231,10 @@ async def build(
                 page.tokens, options, applied, ask_llm_for("select", number), avoid
             )
         if gate is not None:
-            yield _page_result(page, options, gate, "gemini", attempts)
+            yield await asyncio.to_thread(_page_result, page, options, gate, "gemini", attempts)
             continue
-        selection = select_rule(page.tokens, options, applied, avoid, stats)
+        selection = await asyncio.to_thread(
+            select_rule, page.tokens, options, applied, avoid, stats
+        )
         gate = apply_gate(page.tokens, options, selection, applied)
-        yield _page_result(page, options, gate, "rule", attempts)
+        yield await asyncio.to_thread(_page_result, page, options, gate, "rule", attempts)
