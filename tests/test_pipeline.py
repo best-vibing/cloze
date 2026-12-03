@@ -51,6 +51,18 @@ def test_prepare_preserves_low_text_pages_and_images(monkeypatch: pytest.MonkeyP
     assert [call.args[1] for call in render.call_args_list] == [1, 2]
 
 
+def test_prepare_reuses_saved_tokens_without_extracting(monkeypatch: pytest.MonkeyPatch) -> None:
+    saved = [page_with_text(1, "인공지능은 데이터를 학습한다")]
+    extract = Mock()
+    monkeypatch.setattr(pipeline, "extract_tokens", extract)
+    monkeypatch.setattr(pipeline, "render_page", Mock(return_value=Image.new("RGB", (2, 2))))
+
+    prepared = pipeline.prepare(b"test pdf", saved)
+
+    extract.assert_not_called()
+    assert [page.tokens for page in prepared] == saved
+
+
 def test_prepare_rejects_exactly_eighty_percent_low_text(monkeypatch: pytest.MonkeyPatch) -> None:
     pages = [page_with_text(1, "Readable body")] + [page_with_text(i, str(i)) for i in range(2, 6)]
     monkeypatch.setattr(pipeline, "extract_tokens", Mock(return_value=pages))
@@ -82,6 +94,20 @@ def test_analyze_prepared_pdf_without_live_api(name: str, expected_word: str) ->
     call = ask.await_args
     assert call is not None
     assert expected_word in call.args[0]
+
+
+def test_analyze_prepared_pdf_counts_the_prompt_before_generation() -> None:
+    pdf = (Path(__file__).parent / "fixtures" / "sample.pdf").read_bytes()
+    pages = pipeline.prepare(pdf)
+    count = AsyncMock(return_value=100)
+
+    async def ask(prompt: str, schema: dict[str, object]) -> dict[str, str]:
+        count.assert_awaited_once_with(prompt)
+        return {"doc_type": "강의 슬라이드", "preset": "concept", "reason": "테스트 응답"}
+
+    result = asyncio.run(pipeline.analyze_document(pages, ask, count_tokens=count))
+
+    assert result["source"] == "llm"
 
 
 def test_prepare_rejects_document_with_only_repeated_footer(
@@ -388,3 +414,31 @@ def test_build_retries_a_selection_with_an_exposed_answer() -> None:
     retry_prompt = ask.await_args_list[1].args[0]
     assert "answer_exposed" in retry_prompt
     assert "token_ids" in retry_prompt
+
+
+def test_build_retry_asks_gemini_with_the_next_seed() -> None:
+    # 가짜 ask_llm이 seed를 기록한다. 두 번 다 거절되면 규칙 선택기로 넘어간다(#135).
+    seeds: list[int] = []
+
+    async def ask(
+        prompt: str, schema: dict[str, object], /, *, seed: int, temperature: float
+    ) -> dict[str, object]:
+        seeds.append(seed)
+        raise LLMInvalidResponse("bad schema")
+
+    async def run() -> list[pipeline.PageResult]:
+        return [
+            result
+            async for result in pipeline.build(
+                [prepared_page(1)],
+                Policy(preset="concept", seed=7, density=50),
+                Mock(return_value=ask),
+                skip_pages=set(),
+                analysis=None,
+                avoid_ids={},
+            )
+        ]
+
+    assert [result.source for result in asyncio.run(run())] == ["rule"]
+    assert [result.source for result in asyncio.run(run())] == ["rule"]
+    assert seeds == [7, 8, 7, 8]

@@ -7,7 +7,7 @@ from typing import Literal
 
 from PIL.Image import Image
 
-from cloze.core.analyze import PRESETS, AskLLM
+from cloze.core.analyze import PRESETS, AskLLM, CountTokens
 from cloze.core.analyze import analyze_document as analyze_tokens
 from cloze.core.errors import LLMInvalidResponse, LLMPermanentError, LLMQuotaExhausted
 from cloze.core.extract import extract_tokens
@@ -33,9 +33,12 @@ class PreparedPage:
     has_text: bool
 
 
-def prepare(pdf: bytes) -> list[PreparedPage]:
-    """Extract text and images, leaving low-text pages available for rendering."""
-    pages = extract_tokens(pdf)
+def prepare(pdf: bytes, saved: list[PageTokens] | None = None) -> list[PreparedPage]:
+    """Extract text and images, leaving low-text pages available for rendering.
+
+    saved: 같은 추출 버전으로 저장해 둔 토큰(L2). 있으면 추출을 건너뛰고 이미지만 렌더링한다.
+    """
+    pages = saved if saved is not None else extract_tokens(pdf)
     candidates = filter_candidates(pages, Policy(seed=0))
     readable = [
         _has_readable_text(page, options) for page, options in zip(pages, candidates, strict=True)
@@ -90,8 +93,13 @@ class PageResult:
     fallback_reason: FallbackReason | None = None
 
 
-async def analyze_document(pages: Sequence[PreparedPage], ask_llm: AskLLM) -> dict[str, str]:
-    return await analyze_tokens([page.tokens.tokens for page in pages], ask_llm)
+async def analyze_document(
+    pages: Sequence[PreparedPage], ask_llm: AskLLM, *, count_tokens: CountTokens | None = None
+) -> dict[str, str]:
+    """Forward the caller's token counter while analyzing already extracted pages."""
+    return await analyze_tokens(
+        [page.tokens.tokens for page in pages], ask_llm, count_tokens=count_tokens
+    )
 
 
 def _resolved_policy(policy: Policy, analysis: Mapping[str, str] | None) -> Policy:

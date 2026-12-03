@@ -624,6 +624,16 @@ class GeminiClient:
         until = await self._quota_flags.get_until(self._settings.gemini_model)
         return until is not None and self._clock() < until
 
+    async def _raise_if_quota_flag_set(self) -> None:
+        """플래그가 살아 있으면 전송 없이 일반 LLMQuotaExhausted를 올린다.
+
+        _QuotaExhausted가 아니므로 _request가 플래그를 다시 세우지 않는다. 종료된 클라이언트는
+        플래그와 상관없이 다음 전송에서 closed 오류로 끝난다.
+        """
+        if not self._closed and await self._quota_flag_is_set():
+            # 실제 요청이 아니므로 on_attempt(llm_calls 기록)를 부르지 않는다.
+            raise LLMQuotaExhausted("Gemini quota flag is set until it expires")
+
     async def _request_with_retry(
         self,
         operation: Callable[[GeminiTransport], Awaitable[GeminiResponse | str]],
@@ -645,6 +655,8 @@ class GeminiClient:
                     raise failure
                 return cast(JSONObject, result)
             await budget.wait_or_raise(failure)
+            # 기다리는 동안 다른 요청이 플래그를 세웠을 수 있다. 다시 보내기 전에 한 번 더 본다.
+            await self._raise_if_quota_flag_set()
 
     async def ask_llm(
         self,
@@ -673,7 +685,8 @@ class GeminiClient:
             LLMPermanentError: 키, 입력 또는 설정이 잘못되었거나 종료된 경우.
             LLMQuotaExhausted: 하루 한도 429이거나, 어느 한도인지 모르는 429가 대기 뒤에도
                 계속된 경우. 앞선 호출이 세운 한도 플래그가 아직 만료되지 않았으면 전송과
-                on_attempt 호출 없이 바로 올린다. LLMPermanentError의 하위 타입이다.
+                on_attempt 호출 없이 바로 올린다. 재시도 대기 중에 다른 요청이 플래그를
+                세운 경우도 다시 보내지 않고 올린다. LLMPermanentError의 하위 타입이다.
             LLMTransientError: 408·5xx·전송 오류가 세 번, 또는 분당 한도 429가
                 Settings의 횟수·대기 상한까지 지속된 경우.
             LLMInvalidResponse: 응답 파싱 또는 검증이 실패한 경우.
@@ -681,10 +694,7 @@ class GeminiClient:
         try:
             _check_input(prompt, image)
             validator = _validator(schema)
-            # 종료된 클라이언트는 플래그와 상관없이 기존처럼 closed 오류로 끝난다.
-            if not self._closed and await self._quota_flag_is_set():
-                # 실제 요청이 아니므로 on_attempt(llm_calls 기록)를 부르지 않는다.
-                raise LLMQuotaExhausted("Gemini quota flag is set until it expires")
+            await self._raise_if_quota_flag_set()
 
             async def operation(transport: GeminiTransport) -> GeminiResponse | str:
                 if seed is None and temperature is None:
