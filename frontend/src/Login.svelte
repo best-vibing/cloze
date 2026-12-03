@@ -1,19 +1,44 @@
 <script>
-  // 로그인 창(#35). 가입 화면은 없다. 계정은 팀이 CLI로 만든다(계약 2절 계정 관리).
-  // App이 지금 화면 위에 띄우므로, 로그인하면 쓰던 화면(입력한 답 포함)으로 그대로 돌아간다.
+  // 로그인 창(#35). App이 지금 화면 위에 띄우므로, 로그인하면 쓰던 화면(입력한 답 포함)으로 그대로 돌아간다.
+  // 서버에서 웹 가입이 켜져 있으면(#171) "회원가입"으로 가입 화면(Signup.svelte)을 같은 창 안에 보인다.
+  // 꺼져 있으면 예전처럼 계정은 팀이 CLI로 만든다(계약 2절 계정 관리).
   import { onMount, tick } from "svelte";
-  import { ApiError, login } from "./api.js";
+  import { ApiError, login, signupAvailable } from "./api.js";
+  import Signup from "./Signup.svelte";
 
   let loginId = $state("");
   let password = $state("");
   let busy = $state(false);
   let problem = $state("");
+  let notice = $state("");
+  let canSignup = $state(false);
+  let signingUp = $state(false);
   let first;
+  let passwordInput;
   // 서버가 받는 최대 길이(#125 LoginBody). 넘기면 서버가 invalid_request로 거절하므로 입력에서 먼저 막는다.
   const MAX_ID = 64;
   const MAX_PASSWORD = 256;
 
-  onMount(() => first.focus());
+  onMount(() => {
+    first.focus();
+    signupAvailable().then((available) => (canSignup = available));
+  });
+
+  function openSignup() {
+    problem = "";
+    notice = "";
+    signingUp = true;
+  }
+
+  // 가입 화면에서 돌아온다. 가입은 됐는데 로그인을 못 했으면 아이디를 채워 비밀번호 칸으로 보낸다.
+  async function closeSignup(id, message = "") {
+    signingUp = false;
+    password = "";
+    if (id) loginId = id;
+    await tick();
+    notice = message;
+    (id ? passwordInput : first).focus();
+  }
 
   async function submit(event) {
     event.preventDefault();
@@ -31,6 +56,7 @@
     }
     busy = true;
     problem = "";
+    notice = "";
     try {
       await login(id, password);
       password = "";
@@ -46,35 +72,52 @@
 </script>
 
 <!-- 밑의 화면은 App이 inert로 막는다. 로그인 말고는 할 수 있는 일이 없어 닫기 버튼은 두지 않는다. -->
-<div class="backdrop" role="dialog" aria-modal="true" aria-labelledby="login-title">
-  <form class="card" onsubmit={submit}>
-    <img src="/logo.webp" alt="Cloze" height="40" />
-    <h1 id="login-title">로그인</h1>
-    <label>
-      아이디
-      <input
-        bind:this={first}
-        bind:value={loginId}
-        autocomplete="username"
-        maxlength={MAX_ID}
-        required
-      />
-    </label>
-    <label>
-      비밀번호
-      <input
-        type="password"
-        bind:value={password}
-        autocomplete="current-password"
-        maxlength={MAX_PASSWORD}
-        required
-      />
-    </label>
-    <!-- 실시간 영역은 글자가 바뀌기 전부터 DOM에 있어야 낭독된다. 비면 :empty로 숨긴다. -->
-    <p class="problem" role="alert">{problem}</p>
-    <button class="primary" type="submit" disabled={busy}>{busy ? "확인하는 중…" : "로그인"}</button>
-    <p class="muted">계정은 팀에 요청해 주세요.</p>
-  </form>
+<div
+  class="backdrop"
+  role="dialog"
+  aria-modal="true"
+  aria-labelledby={signingUp ? "signup-title" : "login-title"}
+>
+  {#if signingUp}
+    <Signup onback={closeSignup} />
+  {:else}
+    <form class="card" onsubmit={submit}>
+      <img src="/logo.webp" alt="Cloze" height="40" />
+      <h1 id="login-title">로그인</h1>
+      <label>
+        아이디
+        <input
+          bind:this={first}
+          bind:value={loginId}
+          autocomplete="username"
+          maxlength={MAX_ID}
+          required
+        />
+      </label>
+      <label>
+        비밀번호
+        <input
+          bind:this={passwordInput}
+          type="password"
+          bind:value={password}
+          autocomplete="current-password"
+          maxlength={MAX_PASSWORD}
+          required
+        />
+      </label>
+      <!-- 실시간 영역은 글자가 바뀌기 전부터 DOM에 있어야 낭독된다. 비면 :empty로 숨긴다. -->
+      <p class="problem" role="alert">{problem}</p>
+      <p class="notice" role="status">{notice}</p>
+      <button class="primary" type="submit" disabled={busy}>{busy ? "확인하는 중…" : "로그인"}</button>
+      {#if canSignup}
+        <button class="link" type="button" disabled={busy} onclick={openSignup}>
+          계정이 없어요 · 회원가입
+        </button>
+      {:else}
+        <p class="muted">계정은 팀에 요청해 주세요.</p>
+      {/if}
+    </form>
+  {/if}
 </div>
 
 <style>
@@ -84,6 +127,7 @@
     display: grid;
     place-items: center;
     padding: 16px;
+    overflow: auto;
     background: var(--bg);
     z-index: 10;
   }
@@ -135,8 +179,21 @@
   .problem {
     color: var(--danger);
   }
-  .problem:empty {
+  .problem:empty,
+  .notice:empty {
     display: none;
+  }
+  .notice {
+    color: var(--correct);
+  }
+  .link {
+    font: inherit;
+    font-size: 0.9rem;
+    padding: 4px;
+    border: 0;
+    background: none;
+    color: var(--accent);
+    cursor: pointer;
   }
   .muted {
     color: var(--muted);

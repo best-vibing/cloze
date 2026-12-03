@@ -25,6 +25,9 @@
 //   session_expired 풀이 화면까지는 되고, 첫 답안 제출이나 정답 공개 때 로그인이 풀려 401 unauthorized.
 //                 다시 로그인하면 그 뒤로는 된다
 //   llm_quota · llm_unavailable  done이지만 AI를 그만 부르고 규칙으로 고른 쪽이 있다(fallback_reason, #148)
+//   signup_off    로그인 전 상태이고 서버에서 가입이 꺼져 있다(GET /auth/signup 404). 회원가입 버튼이 없다(#171)
+//   signup_limited 로그인 전 상태이고 가입이 늘 429 too_many_signup_attempts(같은 IP 가입 한도, #171)
+// 가입(#171)은 unauthorized 시나리오에서 확인한다. 아이디 "demo"는 이미 있는 아이디(409 login_id_taken)다.
 // 처리 중(queued·running)인 세트에 답안을 내면 어느 시나리오든 409 not_ready다.
 // 확장자가 .pdf가 아니면 415 not_pdf, 20MB를 넘으면 413 file_too_large는 시나리오와 상관없이 낸다.
 // 같은 PDF를 다시 올렸을 때 기존 document_id를 돌려주는 것(계약 2절 POST /documents)은 흉내 내지 않는다.
@@ -82,7 +85,8 @@ const PAGES = [
 ];
 
 const state = {
-  loggedIn: !["unauthorized", "login_locked"].includes(scenario),
+  loggedIn: !["unauthorized", "login_locked", "signup_off", "signup_limited"].includes(scenario),
+  accounts: new Set(["demo"]), // 가입된 아이디. 비밀번호는 흉내 내지 않는다(로그인은 아래 login() 규칙대로)
   sets: new Map([
     [DEMO_SET_ID, newSet(DEMO_DOCUMENT_ID, "auto")],
     [DEMO2_SET_ID, newSet(DEMO2_DOCUMENT_ID, "auto")],
@@ -98,6 +102,8 @@ const state = {
 };
 
 const ROUTES = [
+  ["GET", /^\/auth\/signup$/, signupAvailable],
+  ["POST", /^\/auth\/signup$/, signup],
   ["POST", /^\/auth\/login$/, login],
   ["POST", /^\/auth\/logout$/, () => { state.loggedIn = false; return reply(204); }],
   ["GET", /^\/documents$/, listDocuments],
@@ -117,13 +123,36 @@ export async function handle(method, path, init) {
   for (const [m, pattern, handler] of ROUTES) {
     const match = method === m && path.match(pattern);
     if (!match) continue;
-    if (handler !== login && !state.loggedIn) return error(401, "unauthorized", "로그인이 필요해요.");
+    const open = [login, signupAvailable, signup].includes(handler); // 로그인 없이 부를 수 있는 요청
+    if (!open && !state.loggedIn) return error(401, "unauthorized", "로그인이 필요해요.");
     return handler(init, ...match.slice(1));
   }
   return error(404, "not_found", "찾을 수 없어요.");
 }
 
 // ---- 핸들러 ----
+
+function signupAvailable() {
+  return scenario === "signup_off" ? notFound() : reply(204);
+}
+
+// 규칙은 서버 SignupBody(계약 2절 계정 관리)와 같다. 가입은 세션을 주지 않는다.
+function signup(init) {
+  if (scenario === "signup_off") return notFound();
+  if (scenario === "signup_limited") {
+    return error(429, "too_many_signup_attempts", "가입 시도가 많아요. 잠시 뒤에 다시 시도해 주세요.");
+  }
+  const { login_id, display_name, password } = JSON.parse(init.body);
+  const id = String(login_id).trim();
+  const name = String(display_name).trim();
+  const length = [...String(password)].length;
+  if (!/^[a-zA-Z0-9_-]{3,64}$/.test(id) || !name || [...name].length > 64 || length < 8 || length > 256) {
+    return error(422, "invalid_request", "요청 형식이 올바르지 않아요.");
+  }
+  if (state.accounts.has(id)) return error(409, "login_id_taken", "이미 사용 중인 아이디예요.");
+  state.accounts.add(id);
+  return reply(201, { login_id: id });
+}
 
 function login(init) {
   const { login_id, password } = JSON.parse(init.body);
