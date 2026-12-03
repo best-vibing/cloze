@@ -21,6 +21,7 @@ STATUS: dict[str, int] = {
     "too_many_running": 429,
     "too_many_login_attempts": 429,
     "service_limit_exceeded": 503,
+    "queue_unavailable": 503,
 }
 
 

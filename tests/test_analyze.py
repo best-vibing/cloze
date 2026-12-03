@@ -256,6 +256,7 @@ def test_known_analysis_errors_fall_back_without_retry(error: Exception) -> None
 @pytest.mark.parametrize(
     "error",
     [
+        LLMInvalidResponse("sensitive"),
         LLMTransientError("sensitive"),
         LLMPermanentError("sensitive"),
         LLMQuotaExhausted("sensitive"),
@@ -273,6 +274,25 @@ def test_call_failure_reason_hides_exception_type(
     (record,) = [r for r in caplog.records if r.name == "cloze.core.analyze"]
     expected = "한도 소진" if isinstance(error, LLMQuotaExhausted) else type(error).__name__
     assert expected in record.getMessage()
+    assert "sensitive" not in caplog.text
+
+
+def test_invalid_analysis_response_reason_is_fixed_and_detail_is_logged(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """허용값 밖 응답도 사용자에게는 고정 문장이고, 형식 오류라는 내용은 로그에만 남는다."""
+    response = {"doc_type": "없는 종류", "preset": "concept", "reason": "sensitive"}
+    with caplog.at_level(logging.WARNING, logger="cloze.core.analyze"):
+        result = asyncio.run(analyze_document(_analysis_pages(), _FakeLLM(response)))
+    assert result == {
+        "doc_type": "기타",
+        "preset": "concept",
+        "reason": CALL_FAILED_REASON,
+        "source": "default",
+    }
+    (record,) = [r for r in caplog.records if r.name == "cloze.core.analyze"]
+    assert record.levelno == logging.WARNING
+    assert "응답 형식 또는 허용값 오류" in record.getMessage()
     assert "sensitive" not in caplog.text
 
 
