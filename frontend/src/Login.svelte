@@ -14,8 +14,9 @@
   let notice = $state("");
   let canSignup = $state(false);
   let signingUp = $state(false);
-  let first;
-  let passwordInput;
+  // 로그인 폼은 가입 화면과 번갈아 다시 만들어져, 다시 묶인 입력칸을 읽도록 $state로 둔다.
+  let first = $state();
+  let passwordInput = $state();
 
   onMount(() => {
     first.focus();
