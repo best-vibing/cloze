@@ -23,7 +23,7 @@ from cloze.infra.db import Base, make_engine, make_sessionmaker
 ALEMBIC_INI = Path(__file__).parents[1] / "alembic.ini"
 ALEMBIC_ENV = Path(cloze.infra.db.__file__).parent / "migrations" / "env.py"
 # blank_sets.fallback_reason(#148) 바로 앞 리비전.
-FALLBACK_REASON_DOWN = "7b2e5c1a9d40"
+FALLBACK_REASON_DOWN = "4c8f2a6d1e57"
 
 
 def test_migrations_have_single_head() -> None:
