@@ -47,7 +47,8 @@ _INSTRUCTIONS = (
     "reason에 선택 이유를 작성하세요. JSON 객체만 반환하세요.\nPDF_DATA\n"
 )
 _DATA_END = "\nEND_PDF_DATA"
-# 호출 실패 때 사용자에게 preset_reason으로 나가는 문장. 예외 종류는 로그에만 남긴다.
+# 호출 실패나 응답 형식 오류 때 사용자에게 preset_reason으로 나가는 문장.
+# 자세한 내용(예외 종류, 형식 오류)은 WARNING 로그에만 남긴다.
 CALL_FAILED_REASON = "자료 분석을 하지 못해 기본 방식으로 진행합니다"
 
 
@@ -361,8 +362,13 @@ async def analyze_document(
             prompt = await _fit_token_budget(prompt, count_tokens)
         response = await ask_llm(prompt, _analysis_schema())
         return _validated_result(response)
-    except LLMInvalidResponse:
-        return _default_result("자료 분석 응답 형식 또는 허용값 오류")
+    except LLMInvalidResponse as error:
+        # 형식 오류도 사용자가 할 수 있는 일이 없어 호출 실패와 같은 문장을 보여 준다.
+        logger.warning(
+            "자료 분석 응답 형식 또는 허용값 오류(%s): 기본 방식으로 진행한다",
+            type(error).__name__,
+        )
+        return _default_result(CALL_FAILED_REASON)
     except (LLMTransientError, LLMPermanentError, TimeoutError) as error:
         _log_call_failure(error)
         return _default_result(CALL_FAILED_REASON)
