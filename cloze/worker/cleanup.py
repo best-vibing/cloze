@@ -16,7 +16,7 @@ from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from sqlalchemy import delete, exists, or_, select
+from sqlalchemy import ColumnElement, delete, exists, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from cloze.infra.db.blank_sets import BlankSetRow
@@ -27,8 +27,15 @@ from cloze.infra.storage import LocalStorage
 
 logger = logging.getLogger(__name__)
 
-# [가설] 신뢰성 설계 1.1의 4번. 쪽마다 updated_at을 갱신하므로 이만큼 멈췄으면 쪽지를 잃었다.
+# [가설] 신뢰성 설계 1.1의 4번. running은 쪽마다 updated_at을 갱신하므로 이만큼 멈췄으면
+# 쪽지를 잃었다. 워커가 죽은 경우의 재배달(XAUTOCLAIM, 15분)이 먼저 일어나므로, 그 뒤에도
+# 멈춰 있을 때만 다시 넣는다.
 STUCK_AFTER = timedelta(minutes=30)
+# [가설] queued는 워커가 집기 전까지 updated_at이 만든 시각 그대로라, 큐에서 차례를 기다리는
+# 세트와 쪽지를 잃은 세트를 시각만으로 가를 수 없다. 작업 하나가 최대 8분이라 앞에 4개만
+# 밀려도 30분을 넘기므로 따로 길게 둔다. ponytail: 시각 기준이라 더 오래 밀리면 쪽지가 하나
+# 더 들어간다. 스트림 대기 목록을 직접 보려면 Redis를 조회해야 해서 시연 규모에서는 하지 않는다.
+QUEUED_STUCK_AFTER = timedelta(hours=2)
 # [가설] #30: 막 저장한 파일(DB 기록 직전)과 막 지운 문서(처리 중인 세트)는 건드리지 않는다.
 GRACE = timedelta(hours=1)
 
@@ -48,11 +55,18 @@ async def cleanup(
         sets = set(await session.scalars(select(BlankSetRow.id)))
     cutoff = now.timestamp() - GRACE.total_seconds()
     removed = await asyncio.to_thread(orphan_paths, storage.root, documents, sets, cutoff)
+    deleted = 0
     for path in removed:
         key = path.relative_to(storage.root).as_posix()
         remove = storage.delete_tree if path.is_dir() else storage.delete
-        await asyncio.to_thread(remove, key)
-    counts["orphans"] = len(removed)
+        try:
+            await asyncio.to_thread(remove, key)
+        except OSError:
+            # 열려 있는 파일(Windows)이나 그 사이에 사라진 파일 하나로 정리 전체를 멈추지 않는다.
+            logger.warning("주인 없는 파일 삭제 실패 %s, 다음 실행으로 미룸", key, exc_info=True)
+        else:
+            deleted += 1
+    counts["orphans"] = deleted
     # 이 줄이 1시간 넘게 없으면 스케줄러가 멈춘 것이다(ADR-011 결과).
     logger.info("정리 작업 끝 %s", counts)
     return counts
@@ -63,8 +77,12 @@ async def _requeue_stuck(sessions: Sessions, enqueue: Enqueue, now: datetime) ->
         stuck = list(
             await session.scalars(
                 select(BlankSetRow.id).where(
-                    BlankSetRow.status.in_(("queued", "running")),
-                    BlankSetRow.updated_at < now - STUCK_AFTER,
+                    or_(
+                        (BlankSetRow.status == "running")
+                        & (BlankSetRow.updated_at < now - STUCK_AFTER),
+                        (BlankSetRow.status == "queued")
+                        & (BlankSetRow.updated_at < now - QUEUED_STUCK_AFTER),
+                    )
                 )
             )
         )
@@ -82,31 +100,57 @@ async def _requeue_stuck(sessions: Sessions, enqueue: Enqueue, now: datetime) ->
     return requeued
 
 
-async def _purge_documents(sessions: Sessions, storage: LocalStorage, now: datetime) -> int:
+def _purgeable(now: datetime) -> ColumnElement[bool]:
+    """지워도 되는 문서: 삭제 표시한 지 유예가 지났거나, 만든 지 유예가 지났는데 세트가 없다."""
     has_set = exists().where(BlankSetRow.document_id == DocumentRow.id)
+    return or_(
+        DocumentRow.deleted_at < now - GRACE,
+        (DocumentRow.created_at < now - GRACE) & ~has_set,
+    )
+
+
+async def _purge_documents(sessions: Sessions, storage: LocalStorage, now: datetime) -> int:
     async with sessions() as session:
-        targets = list(
-            await session.scalars(
-                select(DocumentRow.id).where(
-                    or_(
-                        DocumentRow.deleted_at < now - GRACE,
-                        (DocumentRow.created_at < now - GRACE) & ~has_set,
-                    )
-                )
-            )
-        )
+        targets = list(await session.scalars(select(DocumentRow.id).where(_purgeable(now))))
+    purged = 0
     for document_id in targets:
-        async with sessions() as session:
-            sets = select(BlankSetRow.id).where(BlankSetRow.document_id == document_id)
-            await session.execute(delete(BlankRow).where(BlankRow.set_id.in_(sets)))
-            await session.execute(delete(BlankSetPageRow).where(BlankSetPageRow.set_id.in_(sets)))
-            # llm_calls.set_id는 외래 키가 비운다(ON DELETE SET NULL). 비용 기록은 남긴다.
-            await session.execute(delete(BlankSetRow).where(BlankSetRow.document_id == document_id))
-            await session.execute(delete(PageRow).where(PageRow.document_id == document_id))
-            await session.execute(delete(DocumentRow).where(DocumentRow.id == document_id))
-            await session.commit()
+        if await _purge_document(sessions, storage, document_id, now):
+            purged += 1
+    return purged
+
+
+async def _purge_document(
+    sessions: Sessions, storage: LocalStorage, document_id: uuid.UUID, now: datetime
+) -> bool:
+    """문서 하나를 행·파일째 지운다. 고른 뒤 조건이 깨졌으면 건드리지 않고 False."""
+    async with sessions() as session:
+        # 고른 뒤 조건이 깨졌을 수 있다: 세트 없이 남은 옛 문서에 같은 PDF를 다시 올리면 문서가
+        # 재사용되고 새 세트가 붙는다. 행을 잠근 뒤(잠그면 그 문서에 세트를 붙이는 쪽이 기다린다)
+        # 조건을 다시 보고, 깨졌으면 건드리지 않는다. 잠금과 재확인은 문장을 나눠야 재확인이 최신
+        # 상태를 본다.
+        await session.scalar(
+            select(DocumentRow.id).where(DocumentRow.id == document_id).with_for_update()
+        )
+        still = await session.scalar(
+            select(DocumentRow.id).where(DocumentRow.id == document_id, _purgeable(now))
+        )
+        if still is None:
+            await session.rollback()
+            return False
+        sets = select(BlankSetRow.id).where(BlankSetRow.document_id == document_id)
+        await session.execute(delete(BlankRow).where(BlankRow.set_id.in_(sets)))
+        await session.execute(delete(BlankSetPageRow).where(BlankSetPageRow.set_id.in_(sets)))
+        # llm_calls.set_id는 외래 키가 비운다(ON DELETE SET NULL). 비용 기록은 남긴다.
+        await session.execute(delete(BlankSetRow).where(BlankSetRow.document_id == document_id))
+        await session.execute(delete(PageRow).where(PageRow.document_id == document_id))
+        await session.execute(delete(DocumentRow).where(DocumentRow.id == document_id))
+        await session.commit()
+    try:
         await asyncio.to_thread(storage.delete_tree, f"documents/{document_id}")
-    return len(targets)
+    except OSError:
+        # 행은 이미 지웠다. 남은 폴더는 다음 실행이 "주인 없는 파일"로 지운다.
+        logger.warning("문서 폴더 삭제 실패 %s, 다음 실행으로 미룸", document_id, exc_info=True)
+    return True
 
 
 def orphan_paths(
@@ -130,7 +174,7 @@ def orphan_paths(
                 if _uuid(s.name) not in sets and _older(s, cutoff)
             ]
             # put이 쓰다 죽으면 남는 임시 파일(LocalStorage.put)
-            found += [t for t in sorted(folder.rglob(".*.tmp")) if t.stat().st_mtime < cutoff]
+            found += [t for t in sorted(folder.rglob(".*.tmp")) if _older(t, cutoff)]
     return found
 
 
@@ -141,6 +185,17 @@ def _uuid(name: str) -> uuid.UUID | None:
         return None
 
 
+def _mtime(path: Path) -> float | None:
+    """마지막 수정 시각. 워커가 그 사이에 옮기거나 지운 파일이면 None(os.replace와 겹침)."""
+    try:
+        return path.stat().st_mtime
+    except FileNotFoundError:
+        return None
+
+
 def _older(path: Path, cutoff: float) -> bool:
-    times = [path.stat().st_mtime] + [p.stat().st_mtime for p in path.rglob("*")]
-    return max(times) < cutoff
+    """path와 그 아래 모든 파일이 cutoff보다 오래됐는가. 훑는 사이에 사라진 것은 건너뛴다."""
+    times = [_mtime(path)] + [_mtime(p) for p in path.rglob("*")]
+    seen = [t for t in times if t is not None]
+    # 경로 자신이 사라졌으면 지울 것이 없다.
+    return times[0] is not None and max(seen) < cutoff

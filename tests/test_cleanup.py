@@ -21,7 +21,14 @@ from cloze.infra.db.llm_calls import LLMCallRow
 from cloze.infra.db.pages import BlankSetPageRow, PageRow
 from cloze.infra.db.users import UserRow
 from cloze.infra.storage import LocalStorage, page_keys, redacted_key, source_key
-from cloze.worker.cleanup import GRACE, cleanup, orphan_paths
+from cloze.worker.cleanup import (
+    GRACE,
+    QUEUED_STUCK_AFTER,
+    STUCK_AFTER,
+    _purge_document,
+    cleanup,
+    orphan_paths,
+)
 
 type Sessions = async_sessionmaker[AsyncSession]
 OLD = 3 * 3600.0  # 유예(1시간)보다 오래된 파일의 나이(초)
@@ -183,6 +190,14 @@ def test_cleanup_purges_deleted_and_setless_documents(tmp_path: Path) -> None:
         async def no_enqueue(set_id: uuid.UUID) -> None:
             enqueued.append(set_id)  # 다른 테스트가 남긴 세트일 수 있어 여기 것만 본다
 
+        async with sessions() as session:
+            deleted_calls = list(
+                await session.scalars(
+                    select(LLMCallRow.id).where(LLMCallRow.set_id.in_(deleted_sets))
+                )
+            )
+        assert len(deleted_calls) == 1
+
         counts = await cleanup(sessions, storage, no_enqueue, datetime.now(UTC))
         assert counts["documents"] >= 2  # 다른 테스트가 남긴 오래된 문서도 지울 수 있다
 
@@ -194,7 +209,10 @@ def test_cleanup_purges_deleted_and_setless_documents(tmp_path: Path) -> None:
         assert await _count(sessions, BlankRow.set_id.in_(deleted_sets)) == 0
         assert await _count(sessions, BlankSetPageRow.set_id.in_(deleted_sets)) == 0
         # 비용 기록은 남고 세트 연결만 비운다(하루 비용 상한이 풀리지 않게).
-        assert await _count(sessions, LLMCallRow.set_id.is_(None)) >= 1
+        # 공유 DB 전체 개수가 아니라 이 테스트가 만든 기록을 id로 직접 본다.
+        assert await _count(
+            sessions, LLMCallRow.id.in_(deleted_calls), LLMCallRow.set_id.is_(None)
+        ) == len(deleted_calls)
 
         for kept in (just_deleted, alive):
             assert await _count(sessions, DocumentRow.id == kept) == 1
@@ -211,16 +229,21 @@ def test_cleanup_purges_deleted_and_setless_documents(tmp_path: Path) -> None:
 def test_cleanup_requeues_only_stuck_sets(tmp_path: Path) -> None:
     async def test(sessions: Sessions) -> None:
         storage = LocalStorage(tmp_path)
-        _, (stuck, fresh, done) = await _document(
-            sessions, storage, deleted=None, sets=["running", "queued", "done"]
+        _, (stuck, fresh, waiting, lost, done) = await _document(
+            sessions, storage, deleted=None, sets=["running", "queued", "queued", "queued", "done"]
         )
-        long_ago = datetime.now(UTC) - timedelta(hours=1)
+        # waiting: 큐에서 차례를 기다리는 세트(running 기준 30분은 넘었지만 queued 기준은 아님)
+        # lost: 쪽지를 잃은 것으로 볼 만큼 오래된 queued
+        now = datetime.now(UTC)
         async with sessions() as session:
-            await session.execute(
-                update(BlankSetRow)
-                .where(BlankSetRow.id.in_([stuck, done]))
-                .values(updated_at=long_ago)
-            )
+            for ids, age in (
+                ([stuck, done], timedelta(hours=1)),
+                ([waiting], STUCK_AFTER + timedelta(minutes=1)),
+                ([lost], QUEUED_STUCK_AFTER + timedelta(minutes=1)),
+            ):
+                await session.execute(
+                    update(BlankSetRow).where(BlankSetRow.id.in_(ids)).values(updated_at=now - age)
+                )
             await session.commit()
 
         enqueued: list[uuid.UUID] = []
@@ -229,7 +252,9 @@ def test_cleanup_requeues_only_stuck_sets(tmp_path: Path) -> None:
             enqueued.append(set_id)
 
         await cleanup(sessions, storage, enqueue, datetime.now(UTC))
-        assert stuck in enqueued and fresh not in enqueued and done not in enqueued
+        assert stuck in enqueued and lost in enqueued
+        # 차례를 기다리는 queued는 다시 넣지 않는다(워커가 둘 이상이면 같은 세트를 두 번 돌린다).
+        assert not {fresh, waiting, done} & set(enqueued)
 
         async def broken(_: uuid.UUID) -> None:
             raise ConnectionError("redis down")
@@ -239,3 +264,88 @@ def test_cleanup_requeues_only_stuck_sets(tmp_path: Path) -> None:
         assert counts["requeued"] == 0
 
     _run(test)
+
+
+def test_purge_skips_document_that_gained_a_set_after_selection(tmp_path: Path) -> None:
+    """세트 없이 남은 옛 문서에 같은 PDF를 다시 올려 새 세트가 붙으면 지우지 않는다."""
+
+    async def test(sessions: Sessions) -> None:
+        storage = LocalStorage(tmp_path)
+        setless, _ = await _document(sessions, storage, deleted=None, sets=[])
+        control, _ = await _document(sessions, storage, deleted=None, sets=[])
+        now = datetime.now(UTC)
+        # 고른 뒤 새 세트가 커밋된 상황: 문서 행은 그대로, 세트만 붙는다.
+        async with sessions() as session:
+            owner = await session.scalar(
+                select(DocumentRow.owner_id).where(DocumentRow.id == setless)
+            )
+            session.add(
+                BlankSetRow(
+                    document_id=setless,
+                    requested_by=owner,
+                    idempotency_key=uuid.uuid4().hex,
+                    request_hash="h",
+                    preset_requested="concept",
+                    seed=1,
+                    progress_total=1,
+                    status="queued",
+                )
+            )
+            await session.commit()
+
+        assert not await _purge_document(sessions, storage, setless, now)
+        assert await _count(sessions, DocumentRow.id == setless) == 1
+        assert await _count(sessions, BlankSetRow.document_id == setless) == 1
+        assert (tmp_path / "documents" / str(setless) / "source.pdf").exists()
+        # 세트가 끝까지 없는 문서는 지운다(위 검사가 아무것도 안 지우는 것이 아님을 확인).
+        assert await _purge_document(sessions, storage, control, now)
+        assert await _count(sessions, DocumentRow.id == control) == 0
+
+    _run(test)
+
+
+def test_cleanup_survives_file_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """파일 하나를 못 지워도 정리 작업은 끝까지 돌고 끝 로그의 숫자는 실제로 지운 것만 센다."""
+
+    async def test(sessions: Sessions) -> None:
+        storage = LocalStorage(tmp_path)
+        orphan = uuid.uuid4()
+        storage.put(source_key(orphan), b"pdf")
+        _age(tmp_path / "documents", OLD, datetime.now(UTC).timestamp())
+
+        def locked(self: LocalStorage, key: str) -> None:
+            raise PermissionError(f"열려 있는 파일: {key}")
+
+        async def no_enqueue(_: uuid.UUID) -> None:
+            return None
+
+        monkeypatch.setattr(LocalStorage, "delete_tree", locked)
+        counts = await cleanup(sessions, storage, no_enqueue, datetime.now(UTC))
+        assert counts["orphans"] == 0
+        assert (tmp_path / "documents" / str(orphan)).exists()  # 못 지웠으니 다음 실행이 다시 한다
+
+    _run(test)
+
+
+def test_orphan_paths_ignores_files_that_vanish_while_scanning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """워커의 os.replace와 겹쳐 stat 직전에 사라진 임시 파일은 건너뛴다.
+
+    예외 하나로 정리 작업 전체가 멈추지 않아야 한다.
+    """
+    now = 1_000_000_000.0
+    doc = uuid.uuid4()
+    storage = LocalStorage(tmp_path)
+    storage.put(source_key(doc), b"pdf")
+    storage.put(f"documents/{doc}/pages/v1/.1.json.abcd.tmp", b"half")
+    _age(tmp_path / "documents", OLD, now)
+    real_stat = Path.stat
+
+    def vanishing(self: Path, **kwargs: object) -> os.stat_result:
+        if self.name.endswith(".tmp"):
+            raise FileNotFoundError(self.name)
+        return real_stat(self, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "stat", vanishing)
+    assert orphan_paths(tmp_path, {doc}, set(), now - GRACE.total_seconds()) == []
