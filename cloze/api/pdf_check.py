@@ -43,14 +43,18 @@ async def check_pdf(pdf: bytes, settings: Settings) -> int:
     found = await asyncio.to_thread(
         _probe, pdf, settings.upload_probe_timeout_s, settings.upload_probe_memory_mb
     )
+    return _validated_page_count(found, settings.upload_max_pages)
+
+
+def _validated_page_count(found: dict[str, Any], page_limit: int) -> int:
     for key, message in _REJECTED.items():
         if found.get(key):
             raise ApiError("encrypted_pdf", message)
     pages = found.get("pages")
     if not isinstance(pages, int) or pages < 1:
         raise ApiError("not_pdf", "PDF를 읽을 수 없어요.")
-    if pages > settings.upload_max_pages:
-        raise ApiError("too_many_pages", f"{settings.upload_max_pages}쪽까지 올릴 수 있어요.")
+    if pages > page_limit:
+        raise ApiError("too_many_pages", f"{page_limit}쪽까지 올릴 수 있어요.")
     return pages
 
 
