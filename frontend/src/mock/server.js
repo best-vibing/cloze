@@ -83,6 +83,7 @@ const PAGES = [
 
 const state = {
   loggedIn: !["unauthorized", "login_locked"].includes(scenario),
+  accounts: new Map(),
   sets: new Map([
     [DEMO_SET_ID, newSet(DEMO_DOCUMENT_ID, "auto")],
     [DEMO2_SET_ID, newSet(DEMO2_DOCUMENT_ID, "auto")],
@@ -98,6 +99,8 @@ const state = {
 };
 
 const ROUTES = [
+  ["GET", /^\/auth\/signup$/, signupAvailable],
+  ["POST", /^\/auth\/signup$/, signup],
   ["POST", /^\/auth\/login$/, login],
   ["POST", /^\/auth\/logout$/, () => { state.loggedIn = false; return reply(204); }],
   ["GET", /^\/documents$/, listDocuments],
@@ -117,7 +120,9 @@ export async function handle(method, path, init) {
   for (const [m, pattern, handler] of ROUTES) {
     const match = method === m && path.match(pattern);
     if (!match) continue;
-    if (handler !== login && !state.loggedIn) return error(401, "unauthorized", "로그인이 필요해요.");
+    if (![login, signupAvailable, signup].includes(handler) && !state.loggedIn) {
+      return error(401, "unauthorized", "로그인이 필요해요.");
+    }
     return handler(init, ...match.slice(1));
   }
   return error(404, "not_found", "찾을 수 없어요.");
@@ -125,12 +130,32 @@ export async function handle(method, path, init) {
 
 // ---- 핸들러 ----
 
+function signupAvailable() {
+  return reply(204);
+}
+
+function signup(init) {
+  const { login_id, display_name, password } = JSON.parse(init.body);
+  const id = login_id.trim();
+  const name = display_name.trim();
+  if (!/^[a-zA-Z0-9_-]{3,64}$/.test(id) || !name || name.length > 64 ||
+      password.length < 8 || password.length > 256) {
+    return error(422, "invalid_request", "요청 형식이 올바르지 않아요.");
+  }
+  if (state.accounts.has(id)) return error(409, "login_id_taken", "이미 사용 중인 아이디예요.");
+  state.accounts.set(id, password);
+  return reply(201, { login_id: id });
+}
+
 function login(init) {
   const { login_id, password } = JSON.parse(init.body);
   if (scenario === "login_locked") {
     return error(429, "too_many_login_attempts", "잠시 뒤에 다시 시도해 주세요.");
   }
-  if (!login_id || !password || password === "wrong") {
+  const accepted = state.accounts.has(login_id)
+    ? state.accounts.get(login_id) === password
+    : password && password !== "wrong";
+  if (!login_id || !accepted) {
     return error(401, "invalid_credentials", "아이디 또는 비밀번호가 맞지 않아요.");
   }
   state.loggedIn = true;

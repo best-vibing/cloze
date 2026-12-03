@@ -1,8 +1,9 @@
 """users 테이블과 쿼리 함수. 필드는 docs/design/data-contract.md 4절 users 행이다.
 
-커밋은 호출하는 쪽이 한다. 계정은 API가 아니라 CLI로 만든다(ADR-007).
+커밋은 호출하는 쪽이 한다.
 """
 
+import asyncio
 import uuid
 from datetime import datetime
 
@@ -40,9 +41,8 @@ async def create_user(
     session: AsyncSession, login_id: str, password: str, display_name: str
 ) -> UserRow:
     """같은 login_id가 있으면 flush에서 IntegrityError가 난다."""
-    user = UserRow(
-        login_id=login_id, password_hash=hash_password(password), display_name=display_name
-    )
+    password_hash = await asyncio.to_thread(hash_password, password)
+    user = UserRow(login_id=login_id, password_hash=password_hash, display_name=display_name)
     session.add(user)
     await session.flush()
     return user

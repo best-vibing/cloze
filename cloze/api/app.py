@@ -92,9 +92,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.image_signing_key = image_key.get_secret_value().encode()
     app.state.storage = LocalStorage(settings.storage_dir)
     app.state.sessions = make_sessionmaker(engine)
-    app.state.login_limiter = auth.LoginLimiter(
-        settings.login_fail_limit, settings.login_fail_window_s
-    )
     errors.install(app)
     origin = settings.public_origin.rstrip("/")
 
@@ -122,7 +119,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.middleware("http")(_add_security_headers)
 
     # 라우터는 여기에 추가한다(마운트보다 앞).
-    app.include_router(auth.router)
+    auth.install(app, settings)
     app.include_router(documents.router)
     app.include_router(blank_sets.router)
     app.include_router(attempts.router)
