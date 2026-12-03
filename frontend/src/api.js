@@ -61,21 +61,6 @@ async function request(method, path, options = {}) {
 }
 
 // ---- 인증 (#35) ----
-export async function signupAvailable() {
-  try {
-    await request("GET", "/auth/signup");
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-export function signup(loginId, displayName, password) {
-  return request("POST", "/auth/signup", {
-    json: { login_id: loginId, display_name: displayName, password },
-  });
-}
-
 /** 로그인. 성공하면 LOGGED_IN을 알린다. 실패는 ApiError(invalid_credentials·too_many_login_attempts)다. */
 export async function login(loginId, password) {
   await request("POST", "/auth/login", { json: { login_id: loginId, password } });

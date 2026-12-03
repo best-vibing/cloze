@@ -91,6 +91,14 @@ def test_signup_disabled_by_default(client: TestClient) -> None:
     assert client.post("/auth/signup", json={}).status_code == 404
 
 
+def test_signup_limiter_uses_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CLOZE_SIGNUP_ENABLED", "true")
+    monkeypatch.setenv("CLOZE_SIGNUP_LIMIT", "12")
+    monkeypatch.setenv("CLOZE_SIGNUP_WINDOW_S", "30")
+    limiter = create_app(_settings(tmp_path)).state.signup_limiter
+    assert (limiter.limit, limiter.window_s) == (12, 30)
+
+
 @pytest.fixture
 def signup_client(tmp_path: Path) -> Iterator[TestClient]:
     settings = _settings(tmp_path)

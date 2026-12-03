@@ -48,6 +48,8 @@ class Settings(BaseSettings):
     login_fail_limit: int = 5
     login_fail_window_s: float = 60.0
     signup_enabled: bool = False
+    signup_limit: int = Field(default=5, gt=0)
+    signup_window_s: float = Field(default=60.0, gt=0, allow_inf_nan=False)
     # 업로드 한도와 검사 하위 프로세스 제한(신뢰성 설계 2·5절, [가설]).
     upload_max_bytes: int = 20 * 1024 * 1024
     upload_max_pages: int = 30

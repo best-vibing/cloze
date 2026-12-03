@@ -225,7 +225,7 @@ permanent로 전달한다. 종료는 자동 재시도하거나 생성 기록을 
 
 **인증:** 웹 페이지, 헬스 체크, `/auth/login`, 활성화된 `/auth/signup`은 세션 없이 접근할 수 있다. 인증이 필요한 요청은 서버가 사용자의 존재와 쿠키의 `session_version`을 확인한다. 상태를 바꾸는 요청은 `Origin`이 자기 주소(설정 `CLOZE_PUBLIC_ORIGIN`)일 때만 받는다(CSRF 방어). 헤더가 없거나 다르면 `forbidden_origin`. 쿠키의 Secure 속성은 설정 `COOKIE_SECURE`(기본 켬)로 로컬 개발에서만 끌 수 있다.
 
-**계정 관리:** 기본값은 CLI 발급이다(ADR-007). `CLOZE_SIGNUP_ENABLED=true`로 회원가입을 켜면 IP별 60초에 5회까지 가입을 처리한다. 운영 Compose에서는 신뢰한 게이트웨이가 전달한 클라이언트 IP를 사용한다. 전달 헤더가 없으면 직접 연결 주소를 사용하므로 같은 프록시를 거치는 요청이 한도를 공유한다. 가입 아이디는 대소문자를 구분하고 영문·숫자·밑줄·하이픈 3~64자다. 표시 이름은 앞뒤 공백을 제외하고 1~64자, 비밀번호는 8~256자이며 공백을 보존한다. CLI의 `create-user`는 아이디·비밀번호·표시 이름으로 계정을 만들고, `set-password`는 비밀번호를 재설정하면서 기존 세션을 끊는다.
+**계정 관리:** 기본값은 CLI 발급이다([ADR-014](../decisions/ADR-014-optional-web-signup.md)). `CLOZE_SIGNUP_ENABLED=true`로 회원가입을 켜면 IP별 가입 시도를 제한한다. 횟수는 `CLOZE_SIGNUP_LIMIT`, 시간은 초 단위의 `CLOZE_SIGNUP_WINDOW_S`로 설정하며 기본값은 [설정 코드](../../cloze/config.py)를 따른다. 운영 Compose에서는 신뢰한 게이트웨이가 전달한 클라이언트 IP를 사용한다. 전달 헤더가 없으면 직접 연결 주소를 사용하므로 같은 프록시를 거치는 요청이 한도를 공유한다. 가입 아이디는 대소문자를 구분하고 영문·숫자·밑줄·하이픈 3~64자다. 표시 이름은 앞뒤 공백을 제외하고 1~64자, 비밀번호는 8~256자이며 공백을 보존한다. CLI의 `create-user`는 아이디·비밀번호·표시 이름으로 계정을 만들고, `set-password`는 비밀번호를 재설정하면서 기존 세션을 끊는다.
 
 `fallback_reason`(`null`·`"llm_quota"`·`"llm_unavailable"`)은 모든 상태에 들어간다([#148](https://github.com/best-vibing/cloze/issues/148)). Gemini를 하루 한도나 영구 오류로 그만 부르고 규칙 기반으로 만든 쪽이 그 세트에 있으면 그 이유이고, 없으면 `null`이다. 서버는 코드값만 내보내고 화면 문구는 프론트가 코드별로 정한다. 워커가 쪽 결과(1.4 아래)에서 처음 나온 값을 저장하고, 재실행해도 지우거나 바꾸지 않는다. 재실행은 끝난 쪽을 건너뛰어 그 쪽의 이유를 다시 알 수 없기 때문이다([`cloze/worker/run.py`](../../cloze/worker/run.py)의 `_save_fallback_reason`).
 

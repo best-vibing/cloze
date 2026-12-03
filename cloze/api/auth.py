@@ -86,7 +86,7 @@ def install(app: FastAPI, settings: Settings) -> None:
     app.state.login_limiter = LoginLimiter(settings.login_fail_limit, settings.login_fail_window_s)
     app.include_router(router)
     if settings.signup_enabled:
-        app.state.signup_limiter = LoginLimiter(limit=5, window_s=60.0)
+        app.state.signup_limiter = LoginLimiter(settings.signup_limit, settings.signup_window_s)
         app.include_router(signup_router)
 
 

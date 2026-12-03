@@ -147,7 +147,7 @@ flowchart TB
 | PDF 라이브러리 | **pypdfium2(렌더링) + pdfplumber(단어·글자 좌표)** | 라이선스 부담 없음 → [ADR-002](decisions/ADR-002-pdf-library-pdfplumber.md) |
 | Gemini 요금제 | 개발 중 무료 티어, 다른 사람 자료를 받기 전에 유료 전환 | 무료 티어 입력은 Google 제품 개선에 쓰이고 사람이 검토할 수 있음 [확인] |
 | 배포 | 시연 기기 + Docker Compose. Tailscale로 노출(개발 중 Serve, 발표 때 Funnel). FastAPI가 웹 페이지·API를 한 주소로, Caddy 없음 | 발표 시연까지면 충분하고 비용이 없음. 같은 출처라 쿠키·CORS가 단순 → [ADR-007](decisions/ADR-007-deploy-demo-machine-tailscale.md) |
-| 인증 | 아이디·비밀번호. 계정은 팀이 CLI로 발급(가입 기능 없음), 서명된 세션 쿠키 | 사용자별 문서·한도·시도 기록이 성립. Google 로그인은 후속 → [ADR-007](decisions/ADR-007-deploy-demo-machine-tailscale.md) |
+| 인증 | 아이디·비밀번호와 서명된 세션 쿠키. 기본은 CLI 발급, `CLOZE_SIGNUP_ENABLED=true`면 웹 가입 가능 | 사용자별 문서·한도·시도 기록이 성립. Google 로그인은 후속 → [ADR-014](decisions/ADR-014-optional-web-signup.md) |
 | 프론트 구조 | **Svelte 5 + Vite**, 빌드 결과(정적 파일)를 FastAPI가 같은 주소로 내보냄 | 상태가 많은 화면(폴링·결과·다시 풀기·업로드)을 만들기 쉽고, 텍스트 출력이 기본으로 이스케이프됨. 한글 조합 처리는 직접 구현 → [ADR-012](decisions/ADR-012-frontend-framework-svelte.md) |
 | 개발 환경 | 파이썬 버전과 라이브러리 버전을 팀 전체가 통일 | 10/27 팀 미팅 결정. 구체 버전은 레포 생성 시 고정 |
 
