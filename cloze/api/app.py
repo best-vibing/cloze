@@ -18,6 +18,30 @@ from cloze.infra.db import make_engine, make_sessionmaker
 from cloze.infra.storage import LocalStorage
 
 UNSAFE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+# 모든 응답에 붙이는 보안 헤더(OWASP A02). 웹 페이지와 API가 한 주소라 한곳에서 붙인다.
+# - frame-ancestors·X-Frame-Options: 다른 사이트가 iframe으로 감싸 누르게 하는 클릭재킹을 막는다.
+# - style-src 'unsafe-inline': Svelte의 style: 지시어(BlankPage의 칸 위치)가 style 속성을 쓴다.
+# - img-src data: blob:: 지금은 쓰지 않지만 브라우저가 만드는 미리보기 주소를 막지 않으려고 둔다.
+SECURITY_HEADERS = {
+    "Content-Security-Policy": (
+        "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; "
+        "object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+    ),
+    "X-Frame-Options": "DENY",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "same-origin",
+}
+
+
+async def _add_security_headers(
+    request: Request, call_next: Callable[[Request], Awaitable[Response]]
+) -> Response:
+    response = await call_next(request)
+    for name, value in SECURITY_HEADERS.items():
+        response.headers.setdefault(name, value)
+    return response
+
+
 # [가설] multipart 경계·필드 헤더·preset 몫. 파일 한도 위로 이만큼만 더 받는다.
 MULTIPART_SLACK_BYTES = 64 * 1024
 
@@ -60,7 +84,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         yield
         await engine.dispose()
 
-    app = FastAPI(title="cloze", lifespan=lifespan)
+    # API 문서(/docs·/redoc·/openapi.json)는 공개 주소에서 열지 않는다
+    # (OWASP A02, 엔드포인트 목록 노출). 계약은 docs/api.md가 기준이다.
+    app = FastAPI(title="cloze", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.settings = settings
     app.state.session_secret = settings.session_secret.get_secret_value().encode()
     app.state.image_signing_key = image_key.get_secret_value().encode()
@@ -91,6 +117,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if request.method in UNSAFE_METHODS and request.headers.get("origin") != origin:
             return errors.error_response("forbidden_origin", "다른 곳에서 보낸 요청은 받지 않아요.")
         return await call_next(request)
+
+    # 가장 나중에 등록해 가장 바깥에서 돈다. 위 미들웨어가 바로 돌려보낸 오류 응답에도 붙는다.
+    app.middleware("http")(_add_security_headers)
 
     # 라우터는 여기에 추가한다(마운트보다 앞).
     app.include_router(auth.router)
