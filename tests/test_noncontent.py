@@ -152,6 +152,15 @@ def test_final_end_excludes_only_lower_slide() -> None:
         ([(0.27, 16, "Orientation and"), (0.293, 16, "Overview")], "Example Lecturer", True, True),
         ([(0.27, 16, "Orientation overview")], "Example Lecturer", False, True),
         ([(0.27, 16, "Orientation and"), (0.293, 16, "Overview")], "Example Lecturer", False, True),
+        *[
+            (
+                [(0.27, 16, "Models, and generative"), (0.293, 16, "AI coding tools")],
+                "Example Lecturer",
+                left_aligned,
+                True,
+            )
+            for left_aligned in (True, False)
+        ],
         ([(0.27, 16, "Overview"), (0.293, 16, "Key Terms")], "Example Lecturer", False, False),
         *[
             (
