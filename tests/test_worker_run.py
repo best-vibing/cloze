@@ -11,6 +11,7 @@ from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock, MagicMock
 
 import pypdfium2 as pdfium
 import pytest
@@ -18,9 +19,9 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from cloze.config import load_settings
+from cloze.config import Settings, load_settings
 from cloze.core import pipeline
-from cloze.core.errors import LLMInvalidResponse, LLMTransientError
+from cloze.core.errors import LLMInvalidResponse, LLMPermanentError, LLMTransientError
 from cloze.core.extract import extract_tokens
 from cloze.infra.db import make_engine, make_sessionmaker
 from cloze.infra.db.blank_sets import BlankSetRow
@@ -28,7 +29,7 @@ from cloze.infra.db.documents import DocumentRow
 from cloze.infra.db.llm_calls import LLMCallRow
 from cloze.infra.db.pages import BlankSetPageRow, PageRow
 from cloze.infra.db.users import UserRow
-from cloze.infra.gemini import LLMAttempt
+from cloze.infra.gemini import GeminiClient, LLMAttempt, MemoryQuotaFlagStore
 from cloze.infra.storage import LocalStorage, source_key
 from cloze.worker.run import run_set
 
@@ -428,3 +429,98 @@ def test_bad_set_id_is_dropped_without_retry() -> None:
 
     # 던지면 재시도 미들웨어가 같은 실패를 5번 더 돌린다. DB에 닿기 전에 끝난다.
     asyncio.run(worker.process_set("not-a-uuid"))
+
+
+# --- Gemini를 그만 부른 이유(#148) ---
+
+FAR_FUTURE = datetime(2999, 1, 1, tzinfo=UTC)
+
+
+async def _flagged_client() -> tuple[GeminiClient, MagicMock]:
+    """하루 한도 플래그가 서 있는 실제 GeminiClient. 전송은 가짜라 불리면 횟수가 남는다."""
+    flags = MemoryQuotaFlagStore()
+    settings = Settings()
+    await flags.set_until(settings.gemini_model, FAR_FUTURE)
+    transport = MagicMock()
+    transport.generate = AsyncMock(side_effect=AssertionError("Gemini를 부르면 안 된다"))
+    return GeminiClient(settings, transport=transport, quota_flags=flags), transport
+
+
+def test_quota_flag_finishes_set_without_gemini_and_saves_llm_quota(tmp_path: Path) -> None:
+    async def test(sessions: Sessions) -> None:
+        storage = LocalStorage(tmp_path)
+        set_id = await _new_set(sessions, storage)
+        client, transport = await _flagged_client()
+        await run_set(set_id, sessions, storage, client.ask_llm)
+        blank_set, pages, calls = await _state(sessions, set_id)
+        assert (blank_set.status, pages) == ("done", 3)
+        assert blank_set.fallback_reason == "llm_quota"
+        assert transport.generate.await_count == 0
+        assert calls == []  # 전송하지 않은 호출은 llm_calls에 없다
+
+    _run(test)
+
+
+def test_permanent_error_saves_llm_unavailable(tmp_path: Path) -> None:
+    async def test(sessions: Sessions) -> None:
+        storage = LocalStorage(tmp_path)
+        set_id = await _new_set(sessions, storage)
+        llm = FakeLLM(transient_at=1, error=LLMPermanentError)
+        await run_set(set_id, sessions, storage, llm)
+        blank_set, pages, _ = await _state(sessions, set_id)
+        assert (blank_set.status, pages) == ("done", 3)
+        assert blank_set.fallback_reason == "llm_unavailable"
+        assert llm.calls == 1  # 영구 오류 뒤로는 부르지 않는다
+
+    _run(test)
+
+
+def test_working_gemini_leaves_fallback_reason_null(tmp_path: Path) -> None:
+    async def test(sessions: Sessions) -> None:
+        storage = LocalStorage(tmp_path)
+        set_id = await _new_set(sessions, storage)
+        # 형식 오류는 그 쪽만 규칙 기반으로 넘기고 Gemini를 그만 부르지는 않는다.
+        await run_set(set_id, sessions, storage, FakeLLM())
+        blank_set, _, calls = await _state(sessions, set_id)
+        assert blank_set.status == "done" and len(calls) == 6
+        assert blank_set.fallback_reason is None
+
+    _run(test)
+
+
+class PageTwoFailsOnce(LocalStorage):
+    """2쪽의 가린 이미지를 처음 저장할 때 한 번 실패한다. 1쪽만 저장하고 끊긴 실행을 흉내 낸다."""
+
+    failed = False
+
+    def put(self, key: str, data: bytes) -> None:
+        if "/blank_sets/" in key and key.endswith("/2.webp") and not self.failed:
+            self.failed = True
+            raise OSError("disk")
+        super().put(key, data)
+
+
+def test_rerun_keeps_first_fallback_reason(tmp_path: Path) -> None:
+    """앞 실행이 정한 이유를 재실행이 지우거나 바꾸지 않는다(#148 결정: 처음 값 유지)."""
+
+    async def test(sessions: Sessions) -> None:
+        storage = PageTwoFailsOnce(tmp_path)
+        # 1회차: 1쪽 선택에서 영구 오류 → 1쪽을 규칙 기반으로 저장하고 2쪽 저장에서 끊긴다.
+        set_id = await _new_set(sessions, storage)
+        llm = FakeLLM(transient_at=1, error=LLMPermanentError)
+        with pytest.raises(OSError, match="disk"):
+            await run_set(set_id, sessions, storage, llm)
+        blank_set, pages, _ = await _state(sessions, set_id)
+        assert (blank_set.status, pages, blank_set.fallback_reason) == (
+            "running",
+            1,
+            "llm_unavailable",
+        )
+        # 2회차: 하루 한도 플래그가 서 있어 남은 쪽은 llm_quota로 만들어진다.
+        client, _ = await _flagged_client()
+        await run_set(set_id, sessions, storage, client.ask_llm)
+        blank_set, pages, _ = await _state(sessions, set_id)
+        assert (blank_set.status, pages, blank_set.run_count) == ("done", 3, 2)
+        assert blank_set.fallback_reason == "llm_unavailable"
+
+    _run(test)

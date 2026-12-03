@@ -51,6 +51,7 @@ TOP_FIELDS = {
     "preset_requested",
     "preset_applied",
     "preset_reason",
+    "fallback_reason",
     "pages",
 }
 
@@ -420,6 +421,38 @@ def test_failed_has_error(client: TestClient, seed: Seed) -> None:
         "code": "unreadable_pdf",
         "message": "인식이 잘 안 됐어요, 다시 올려 주세요.",
     }
+
+
+@pytest.mark.parametrize("status", ["queued", "running", "done", "partial", "failed"])
+def test_fallback_reason_in_every_status(client: TestClient, seed: Seed, status: str) -> None:
+    # #148: 모든 상태에 키가 있고, 없으면 null이다.
+    owner = seed.user()
+    made = seed.blank_set(owner, status, total=2)
+    body = _as(client, owner).get(f"/blank-sets/{made.set_id}").json()
+    assert "fallback_reason" in body and body["fallback_reason"] is None
+
+
+@pytest.mark.parametrize("reason", ["llm_quota", "llm_unavailable"])
+def test_fallback_reason_value_is_passed_through(
+    client: TestClient, seed: Seed, reason: str
+) -> None:
+    # 문구는 프론트가 정하므로 서버는 코드값만 그대로 내보낸다. 정답은 여전히 없다.
+    owner = seed.user()
+    for status in ("done", "partial"):
+        made = seed.blank_set(
+            owner,
+            status,
+            total=3,
+            failed_pages=(2,) if status == "partial" else (),
+            fallback_reason=reason,
+        )
+        res = _as(client, owner).get(f"/blank-sets/{made.set_id}")
+        assert res.status_code == 200
+        body = res.json()
+        assert set(body) == TOP_FIELDS
+        assert body["fallback_reason"] == reason
+        assert not _keys(body) & SECRET_FIELDS
+        assert "미토콘드리아" not in res.text
 
 
 def test_failed_without_message_uses_default(client: TestClient, seed: Seed) -> None:
