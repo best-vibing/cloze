@@ -192,8 +192,13 @@
     padding: 4px;
     border: 0;
     background: none;
-    color: var(--accent);
+    color: var(--muted);
     cursor: pointer;
+  }
+  /* 회색이라 링크인 줄 알기 어려워, 마우스를 올리거나 키보드로 가면 밑줄로 누를 수 있음을 보인다. */
+  .link:hover,
+  .link:focus-visible {
+    text-decoration: underline;
   }
   .muted {
     color: var(--muted);
