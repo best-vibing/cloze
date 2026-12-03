@@ -41,3 +41,24 @@ jobs:
         run: uv run alembic upgrade head
       - name: 테스트
         run: uv run pytest
+
+  # 화면이 빌드되는지 본다. 운영 이미지(Dockerfile 1단계)와 같은 명령이라,
+  # 여기서 통과하면 develop 머지 뒤 이미지 빌드에서 frontend 때문에 깨지지 않는다.
+  # DB가 필요 없어 check와 따로 두면 동시에 돌고 먼저 끝난다.
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v7
+      # Node 버전은 Dockerfile의 node:22와 맞춘다
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: 의존성 설치 (package-lock.json 그대로)
+        run: npm ci
+      - name: 빌드
+        run: npm run build

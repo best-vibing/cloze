@@ -15,6 +15,7 @@ import cloze.infra.db.attempts  # noqa: F401
 import cloze.infra.db.blank_sets  # noqa: F401
 import cloze.infra.db.blanks  # noqa: F401
 import cloze.infra.db.documents  # noqa: F401
+import cloze.infra.db.llm_calls  # noqa: F401
 import cloze.infra.db.pages  # noqa: F401
 import cloze.infra.db.users  # noqa: F401
 from cloze.config import load_settings
