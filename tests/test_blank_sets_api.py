@@ -88,6 +88,40 @@ class Made:
     original: dict[int, str]  # 쪽 번호 → 원본 쪽 이미지 키
 
 
+def _add_redacted_pages(
+    session: AsyncSession, made: Made, done_pages: list[int], blanks_per_page: int
+) -> None:
+    for page_no in done_pages:
+        image_key = redacted_key(made.document_id, made.set_id, page_no)
+        made.redacted[page_no] = image_key
+        session.add(
+            BlankSetPageRow(
+                set_id=made.set_id, page_no=page_no, image_key=image_key, selection_source="rule"
+            )
+        )
+        for order in range(1, blanks_per_page + 1):
+            answer = _answer(page_no, order)
+            session.add(
+                BlankRow(
+                    set_id=made.set_id,
+                    page_no=page_no,
+                    order=order,
+                    token_ids=[order],
+                    bbox=[0.1, 0.2, 0.3, 0.25],
+                    type="term",
+                    hint="세포 소기관" if order == 1 else None,
+                    style={
+                        "font_size_ratio": 0.025,
+                        "font_color": "#1a1a1a",
+                        "bg_color": "#ffffff",
+                    },
+                    answer=answer,
+                    variants=[answer + "-다른표기"],
+                    answer_group=7,
+                )
+            )
+
+
 @dataclass
 class Seed:
     """테스트용 행을 넣고, 끝나면 넣은 것만 지운다."""
@@ -169,36 +203,7 @@ class Seed:
                     )
                 )
             await session.flush()
-            for n in done_pages if finished else []:
-                made.redacted[n] = redacted_key(doc.id, blank_set.id, n)
-                session.add(
-                    BlankSetPageRow(
-                        set_id=blank_set.id,
-                        page_no=n,
-                        image_key=made.redacted[n],
-                        selection_source="rule",
-                    )
-                )
-                for order in range(1, blanks_per_page + 1):
-                    session.add(
-                        BlankRow(
-                            set_id=blank_set.id,
-                            page_no=n,
-                            order=order,
-                            token_ids=[order],
-                            bbox=[0.1, 0.2, 0.3, 0.25],
-                            type="term",
-                            hint="세포 소기관" if order == 1 else None,
-                            style={
-                                "font_size_ratio": 0.025,
-                                "font_color": "#1a1a1a",
-                                "bg_color": "#ffffff",
-                            },
-                            answer=_answer(n, order),
-                            variants=[_answer(n, order) + "-다른표기"],
-                            answer_group=7,
-                        )
-                    )
+            _add_redacted_pages(session, made, done_pages if finished else [], blanks_per_page)
             return made
 
         made = _run(work)
