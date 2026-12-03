@@ -133,6 +133,7 @@
       <p class="muted">또는 여기에 PDF 파일을 끌어다 놓기</p>
 
       <p class="muted small">PDF 1개, {LIMITS.maxMb}MB·{LIMITS.maxPages}쪽까지 올릴 수 있어요.</p>
+      <p class="muted small">올린 PDF의 내용은 빈칸을 고르기 위해 외부 AI 서비스(Google Gemini)로 전송돼요.</p>
       <!-- 실시간 영역은 글자가 바뀌기 전부터 DOM에 있어야 낭독된다. 비면 :empty로 숨긴다. -->
       <p class="problem" role="alert">{problem}</p>
       {#if retry}
