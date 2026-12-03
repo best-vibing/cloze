@@ -36,6 +36,18 @@ type DeleteSet = Callable[[AsyncSession, uuid.UUID], Awaitable[None]]
 T0 = datetime(2100, 1, 1, tzinfo=UTC)
 # (selection_source, attempts): Gemini 첫 시도 통과, 재시도 뒤 통과, 두 번 탈락해 규칙, 글자 없음
 PAGES = [("gemini", 1), ("gemini", 2), ("rule", 2), ("none", 0)]
+# (kind, page_no, outcome): 위 쪽들에 맞는 호출. 2쪽은 형식 오류 뒤 통과, 3쪽은 두 번 답했지만 탈락
+CALLS: list[tuple[str, int | None, str]] = [
+    ("analyze", None, "ok"),
+    ("select", 1, "ok"),
+    ("select", 2, "invalid"),
+    ("select", 2, "ok"),
+    ("select", 3, "ok"),
+    ("select", 3, "ok"),
+]
+# 하루 한도에 걸린 세트: 1쪽은 호출 전에 attempts가 1로 올랐지만 Gemini는 답하지 않았다.
+QUOTA_PAGES = [("rule", 1)]
+QUOTA_CALLS: list[tuple[str, int | None, str]] = [("analyze", None, "ok"), ("select", 1, "quota")]
 
 
 def _run(test: Callable[[Sessions], Awaitable[None]]) -> None:
@@ -54,7 +66,15 @@ def _run(test: Callable[[Sessions], Awaitable[None]]) -> None:
         pytest.skip("로컬 DB가 없다: docker compose up -d postgres")
 
 
-async def _make_set(session: AsyncSession, insert: InsertSet, minutes: int, secs: int) -> uuid.UUID:
+async def _make_set(
+    session: AsyncSession,
+    insert: InsertSet,
+    minutes: int,
+    secs: int,
+    pages: list[tuple[str, int]] = PAGES,
+    calls: list[tuple[str, int | None, str]] = CALLS,
+    fallback_reason: str | None = None,
+) -> uuid.UUID:
     set_id = await insert(session, key=f"metrics-{uuid.uuid4().hex[:8]}")
     created = T0 + timedelta(minutes=minutes)
     await session.execute(
@@ -65,9 +85,10 @@ async def _make_set(session: AsyncSession, insert: InsertSet, minutes: int, secs
             finished_at=created + timedelta(seconds=secs),
             status="done",
             progress_total=10,
+            fallback_reason=fallback_reason,
         )
     )
-    for page_no, (source, attempts) in enumerate(PAGES, start=1):
+    for page_no, (source, attempts) in enumerate(pages, start=1):
         session.add(
             BlankSetPageRow(
                 set_id=set_id,
@@ -77,11 +98,6 @@ async def _make_set(session: AsyncSession, insert: InsertSet, minutes: int, secs
                 quality={"survival_ratio": 1.0, "attempts": attempts},
             )
         )
-    calls: list[tuple[str, int | None, str]] = [
-        ("analyze", None, "ok"),
-        ("select", 1, "ok"),
-        ("select", 2, "invalid"),
-    ]
     for kind, call_page, outcome in calls:
         session.add(
             LLMCallRow(
@@ -108,6 +124,18 @@ def test_collects_three_measurements(
                 await _make_set(session, insert_blank_set, minutes, secs)
                 for minutes, secs in ((0, 4), (1, 8), (2, 12))
             ]
+            # Gemini가 답하지 못한 쪽은 게이트 통과율의 분모에서 빠진다.
+            ids.append(
+                await _make_set(
+                    session,
+                    insert_blank_set,
+                    3,
+                    8,
+                    QUOTA_PAGES,
+                    QUOTA_CALLS,
+                    fallback_reason="llm_quota",
+                )
+            )
             # 기간 밖의 세트는 세지 않는다.
             ids.append(await _make_set(session, insert_blank_set, 60 * 24, 100))
             await session.commit()
@@ -127,21 +155,22 @@ def test_collects_three_measurements(
                     )
                     await delete_blank_set(session, set_id)
         time, gate, calls = data["time"], data["gate"], data["calls"]
-        assert (time["sets"], time["p50"], time["max"]) == (3, 8.0, 12.0)
+        assert (time["sets"], time["p50"], time["max"]) == (4, 8.0, 12.0)
         assert dict(gate) == {
-            "pages": 12,
+            "pages": 13,
             "tried": 9,
             "passed": 6,
             "passed_first": 3,
-            "n_rule": 3,
+            "n_rule": 4,
             "n_none": 3,
         }
-        assert (calls["sets"], calls["calls"]) == (3, 9)
-        assert (calls["n_analyze"], calls["n_select"]) == (3, 6)
-        assert (calls["ok"], calls["not_ok"], calls["quota"]) == (6, 3, 0)
+        assert (calls["sets"], calls["calls"]) == (4, 20)
+        assert (calls["n_analyze"], calls["n_select"]) == (4, 16)
+        assert (calls["ok"], calls["not_ok"], calls["quota"]) == (16, 4, 1)
+        assert calls["quota_sets"] == 1
         table = metrics.render(data)
         assert "| 품질 게이트 통과율(Gemini) | 66.7% (6/9) | 첫 시도 통과 3쪽 |" in table
-        assert "| Gemini 호출 수 | 9회 | 세트 3개, 세트당 3.0회 |" in table
+        assert "| Gemini 호출 수 | 20회 | 세트 4개, 세트당 5.0회 |" in table
 
     _run(test)
 

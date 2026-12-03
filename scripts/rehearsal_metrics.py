@@ -9,8 +9,11 @@
     < scripts/rehearsal_metrics.py
 
 - 처리 시간은 created_at → finished_at이다. 큐에서 기다린 시간이 들어간다(DB에 시작 시각이 없다).
-- 게이트 통과율은 Gemini에 선택을 맡긴 쪽(quality.attempts > 0) 가운데 결과가 게이트를 통과해
-  selection_source가 gemini인 쪽의 비율이다. 글자가 없는 쪽과 Gemini를 그만 부른 뒤의 쪽은 빠진다.
+- 게이트 통과율은 Gemini가 선택을 답한 쪽(그 쪽의 select 호출 가운데 outcome이 ok·invalid인
+  것이 있는 쪽) 가운데 결과가 게이트를 통과해 selection_source가 gemini인 쪽의 비율이다.
+  quality.attempts는 호출 전에 올라가 영구 오류·하루 한도로 답을 못 받은 쪽도 1이 되므로
+  쓰지 않는다. 글자가 없는 쪽, Gemini가 답하지 못한 쪽(quota·permanent뿐), 그만 부른 뒤의
+  쪽은 빠진다.
 """
 
 import argparse
@@ -42,15 +45,18 @@ FROM (SELECT extract(epoch FROM s.finished_at - s.created_at) AS secs
 
 GATE_SQL = f"""
 SELECT count(*) AS pages,
-       count(*) FILTER (WHERE (p.quality ->> 'attempts')::int > 0) AS tried,
-       count(*) FILTER (WHERE (p.quality ->> 'attempts')::int > 0
-                        AND p.selection_source = 'gemini') AS passed,
-       count(*) FILTER (WHERE p.selection_source = 'gemini'
-                        AND (p.quality ->> 'attempts')::int = 1) AS passed_first,
-       count(*) FILTER (WHERE p.selection_source = 'rule') AS n_rule,
-       count(*) FILTER (WHERE p.selection_source = 'none') AS n_none
-FROM blank_set_pages p JOIN blank_sets s ON s.id = p.set_id
-WHERE {_PERIOD}
+       count(*) FILTER (WHERE answered) AS tried,
+       count(*) FILTER (WHERE answered AND source = 'gemini') AS passed,
+       count(*) FILTER (WHERE answered AND source = 'gemini' AND attempts = 1) AS passed_first,
+       count(*) FILTER (WHERE source = 'rule') AS n_rule,
+       count(*) FILTER (WHERE source = 'none') AS n_none
+FROM (SELECT p.selection_source AS source,
+             (p.quality ->> 'attempts')::int AS attempts,
+             EXISTS (SELECT 1 FROM llm_calls c
+                     WHERE c.set_id = p.set_id AND c.page_no = p.page_no
+                       AND c.kind = 'select' AND c.outcome IN ('ok', 'invalid')) AS answered
+      FROM blank_set_pages p JOIN blank_sets s ON s.id = p.set_id
+      WHERE {_PERIOD}) t
 """
 
 CALLS_SQL = f"""
