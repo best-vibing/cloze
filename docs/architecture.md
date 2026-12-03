@@ -181,7 +181,8 @@ flowchart TB
 
 - **공개 경로:** 웹 페이지(정적 파일)와 `POST /auth/login`만. 나머지 API와 `/images`는 세션이 필요하고, 없으면 `unauthorized`.
 - **세션 확인:** 쿠키의 서명만 믿지 않는다. 요청마다 사용자가 존재하고 쿠키의 `session_version`이 `users`의 값과 같은지 확인한다. 계정을 지우거나 버전을 올리면 그 계정의 모든 세션이 바로 끊긴다.
-- **CSRF 방어:** 상태를 바꾸는 요청은 POST·DELETE만 쓰고, SameSite=Lax 쿠키에 더해 `Origin` 헤더가 자기 주소인지 확인한다. 요청·응답 모양, 오류 형식과 코드 목록은 [데이터 계약](design/data-contract.md). 채점 규칙과 입력칸 표시는 [채점·입력칸 표시](design/grading-and-overlay.md).
+- **CSRF 방어:** 상태를 바꾸는 요청은 POST·DELETE만 쓰고, SameSite=Lax 쿠키에 더해 `Origin` 헤더가 자기 주소인지 확인한다.
+- **보안 헤더:** 모든 응답(웹 페이지·API·오류)에 CSP(`frame-ancestors 'none'` 포함)·`X-Frame-Options: DENY`·`X-Content-Type-Options: nosniff`·`Referrer-Policy: same-origin`을 붙여 클릭재킹과 MIME 추측을 막는다. 값은 [`cloze/api/app.py`](../cloze/api/app.py)의 `SECURITY_HEADERS`가 기준이다. FastAPI 기본 API 문서(`/docs`·`/redoc`·`/openapi.json`)는 열지 않는다. API 목록은 [API 문서](api.md)가 기준이다. 요청·응답 모양, 오류 형식과 코드 목록은 [데이터 계약](design/data-contract.md). 채점 규칙과 입력칸 표시는 [채점·입력칸 표시](design/grading-and-overlay.md).
 
 ### 3.2 Taskiq 워커
 - 실행: API와 같은 패키지, 별도 컨테이너. 메모리 제한을 건다(PDF 파서 격리).
@@ -334,7 +335,7 @@ pypdfium2로 렌더링하고 pdfplumber로 좌표·폰트를 얻는다([ADR-002]
 비밀값(API 키, DB 비밀번호, 세션 서명 키, 이미지 서명 키)은 환경 변수로 주입하고 레포에는 예시 파일(`deploy/.env.example`)만 둔다. 구성 파일은 [`deploy/compose.yml`](../deploy/compose.yml)이다.
 
 - **노출:** 시연 기기(팀원 기기)의 호스트에 Tailscale을 설치하고 `api` 포트를 노출한다. 개발 중에는 Serve(같은 tailnet의 팀원만), 발표·리허설 때만 Funnel(누구나). HTTPS는 Tailscale이 맡는다.
-- **CD(끌어오기):** `develop` 머지 → CI 통과 → GitHub Container Registry에 이미지 → 시연 기기가 켜져 있는 동안 주기적으로 확인해 `docker compose up -d`로 교체(이때 `migrate`가 먼저 돈다). 레포가 공개이고 이미지에 비밀값이 없으므로 이미지도 공개로 두어, 시연 기기에 레지스트리 토큰을 두지 않는다(#60). 교체는 시연 기기에서 `pull` → `up -d`를 손으로 실행한다. 상시 운영이 아니라서 자동 확인은 두지 않는다(명령은 README 배포 절). 개인 기기에서 GitHub 실행기(self-hosted runner)는 돌리지 않는다.
+- **CD(끌어오기):** `develop` 머지 → CI 통과 → GitHub Container Registry에 이미지 → 시연 기기에서 새 이미지로 교체한다(이때 `migrate`가 먼저 돈다). 레포는 공개다(2026-11-11 확인). 이미지는 비공개로 올라간 것이 2026-12-02에 확인돼(익명 조회 403), 시연 기기는 `read:packages` 권한만 있는 토큰으로 `docker login ghcr.io` 한 뒤 받는다([#60](https://github.com/best-vibing/cloze/issues/60), 명령은 README 배포 절). 교체는 시연 기기에서 `pull` → `up -d`를 손으로 실행한다. 상시 운영이 아니라서 자동 확인은 두지 않는다. 개인 기기에서 GitHub 실행기(self-hosted runner)는 돌리지 않는다.
 - **발표 설정:** 발표 때는 환경 변수로 한도를 바꿔 다시 띄운다(값은 [신뢰성 설계](design/reliability.md) 5.1). 서비스 전체 Gemini 한도는 그대로 둔다.
 - **클라우드 이전:** 평가 기준이 요구하면 같은 Compose를 VPS로 옮긴다. 공개 주소는 Funnel을 그대로 쓰거나 Caddy를 앞에 둔다. 근거와 검토한 대안은 [ADR-007](decisions/ADR-007-deploy-demo-machine-tailscale.md).
 
