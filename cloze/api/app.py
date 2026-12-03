@@ -66,8 +66,7 @@ def _reject_upload_early(request: Request, limit: int) -> Response | None:
     return None
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
-    settings = settings or load_settings()
+def _signing_keys(settings: Settings) -> tuple[bytes, bytes]:
     # 짧거나 빈 키, 문서에 적힌 예시 값으로는 누구나 세션 쿠키를 위조할 수 있다.
     if settings.session_secret is None or len(settings.session_secret.get_secret_value()) < 32:
         raise RuntimeError("CLOZE_SESSION_SECRET이 없거나 32자보다 짧다. .env.example을 본다.")
@@ -77,22 +76,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         raise RuntimeError("CLOZE_IMAGE_SIGNING_KEY가 없거나 32자보다 짧다. .env.example을 본다.")
     if image_key.get_secret_value() == settings.session_secret.get_secret_value():
         raise RuntimeError("CLOZE_IMAGE_SIGNING_KEY는 CLOZE_SESSION_SECRET과 달라야 한다.")
-    engine = make_engine(settings)  # 연결은 첫 요청 때 맺는다
+    return (
+        settings.session_secret.get_secret_value().encode(),
+        image_key.get_secret_value().encode(),
+    )
 
-    @asynccontextmanager
-    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
-        yield
-        await engine.dispose()
 
-    # API 문서(/docs·/redoc·/openapi.json)는 공개 주소에서 열지 않는다
-    # (OWASP A02, 엔드포인트 목록 노출). 계약은 docs/api.md가 기준이다.
-    app = FastAPI(title="cloze", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
-    app.state.settings = settings
-    app.state.session_secret = settings.session_secret.get_secret_value().encode()
-    app.state.image_signing_key = image_key.get_secret_value().encode()
-    app.state.storage = LocalStorage(settings.storage_dir)
-    app.state.sessions = make_sessionmaker(engine)
-    errors.install(app)
+def _install_middleware(app: FastAPI, settings: Settings) -> None:
     origin = settings.public_origin.rstrip("/")
 
     # 나중에 등록한 미들웨어가 바깥에서 먼저 돈다. Origin 검사가 먼저 돌도록 이것을 먼저 등록한다.
@@ -117,6 +107,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     # 가장 나중에 등록해 가장 바깥에서 돈다. 위 미들웨어가 바로 돌려보낸 오류 응답에도 붙는다.
     app.middleware("http")(_add_security_headers)
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    settings = settings or load_settings()
+    session_secret, image_signing_key = _signing_keys(settings)
+    engine = make_engine(settings)  # 연결은 첫 요청 때 맺는다
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        yield
+        await engine.dispose()
+
+    # API 문서(/docs·/redoc·/openapi.json)는 공개 주소에서 열지 않는다
+    # (OWASP A02, 엔드포인트 목록 노출). 계약은 docs/api.md가 기준이다.
+    app = FastAPI(title="cloze", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    app.state.settings = settings
+    app.state.session_secret = session_secret
+    app.state.image_signing_key = image_signing_key
+    app.state.storage = LocalStorage(settings.storage_dir)
+    app.state.sessions = make_sessionmaker(engine)
+    errors.install(app)
+    _install_middleware(app, settings)
 
     # 라우터는 여기에 추가한다(마운트보다 앞).
     auth.install(app, settings)
