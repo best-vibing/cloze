@@ -147,7 +147,7 @@ permanent로 전달한다. 종료는 자동 재시도하거나 생성 기록을 
 
 모든 ID는 무작위 UUID다. 작업 ID와 빈칸 세트 ID는 같다(ADR-006).
 
-**중복 요청 방지:** 세트를 만드는 두 요청(`POST /documents`, `POST /documents/{id}/blank-sets`)은 `Idempotency-Key` 헤더를 받는다. 클라이언트가 사용자 동작 한 번마다 UUID 하나를 만들어 보내고, 같은 키로 다시 오면 서버는 새로 만들지 않고 기존 세트를 돌려준다. 다시 만들기의 seed는 서버가 무작위로 정하므로, seed로는 중복 클릭을 막을 수 없기 때문이다. 같은 키에 **다른 내용**(다른 파일, 다른 방식)이 오면 `invalid_request`로 거절한다. 이를 위해 요청 내용의 지문(파일 sha256과 방식)을 세트에 함께 저장한다.
+**중복 요청 방지:** 세트를 만드는 두 요청(`POST /documents`, `POST /documents/{id}/blank-sets`)은 `Idempotency-Key` 헤더를 받는다. 클라이언트가 사용자 동작 한 번마다 UUID 하나를 만들어 보내고, 같은 키로 다시 오면 서버는 새로 만들지 않고 기존 세트를 돌려준다. 다시 만들기의 seed는 서버가 무작위로 정하므로, seed로는 중복 클릭을 막을 수 없기 때문이다. 같은 키에 **다른 내용**(다른 파일, 다른 방식)이 오면 `invalid_request`로 거절한다. 이를 위해 요청 내용의 지문(업로드는 파일 sha256과 방식, 다시 만들기는 문서 ID와 방식)을 세트에 함께 저장한다.
 
 | API | 요청 | 성공 응답 |
 |---|---|---|
@@ -156,12 +156,12 @@ permanent로 전달한다. 종료는 자동 재시도하거나 생성 기록을 
 | `GET /images/{key}` | 쿼리 `exp`(만료 시각), `sig`(서명) | `200` 가린 이미지(`image/webp`). 서명이 맞고 만료 전이며, 요청자가 소유자이고 문서가 삭제 표시되지 않았을 때만. 아니면 `not_found`. `blank_set_pages`에 있는 키만 내보내므로 원본 PDF·원본 쪽 이미지는 서명이 맞아도 `not_found` |
 | `POST /documents` | multipart: `file`, `preset`(기본 `auto`). 헤더 `Idempotency-Key` | `202` `{document_id, blank_set_id}`. 같은 사용자가 같은 PDF를 올리면 기존 `document_id`를 돌려준다 |
 | `POST /documents/{id}/blank-sets` | `{preset}`. 헤더 `Idempotency-Key` | `202` `{blank_set_id}`. 같은 요청 키면 기존 세트 ID |
-| `GET /documents` | — | `200` 내 문서 목록 `[{document_id, filename, blank_sets}]`. `blank_sets`는 그 문서의 세트 요약 배열(`blank_set_id`, `preset_applied`, `status`, `created_at`) |
+| `GET /documents` | — | `200` 내 문서 목록 `[{document_id, filename, blank_sets}]`. `blank_sets`는 그 문서의 세트 요약 배열(`blank_set_id`, `preset_applied`, `status`, `created_at`). 세트가 하나도 없는 문서(작업 등록에 실패해 세트를 지운 문서)는 넣지 않는다 |
 | `GET /blank-sets/{id}` | — | `200` 아래 예시. 폴링 겸용 |
 | `POST /blank-sets/{id}/attempts` | `{answers: {blank_id: 입력}}` | `200` `{attempt_id, results: {blank_id: correct / near / wrong}, score, after_reveal}`. 횟수 제한 없음 |
 | `GET /blank-sets/{id}/attempts` | — | `200` 내 시도 목록 `[{attempt_id, submitted_at, score, after_reveal, revealed_at}]`. 처음 풀이와 복습을 나눠 볼 때 쓴다 |
 | `POST /attempts/{id}/reveal` | — | `200` `{answers: {blank_id: 정답}}`. 제출한 시도라면 언제든. 공개 시각을 그 시도에 기록하므로 `GET`이 아니다(미리 불러오기나 새로고침으로 공개 기록이 생기지 않게) |
-| `DELETE /documents/{id}` | — | `204`. 삭제 표시(`deleted_at`)를 하고 바로 응답한다. 이후 목록·조회에서 보이지 않고, 세트·빈칸·시도·이미지의 실제 삭제는 정리 작업이 한다 |
+| `DELETE /documents/{id}` | — | `204`. 삭제 표시(`deleted_at`)를 하고 바로 응답한다. 이후 목록·조회에서 보이지 않고, 세트·빈칸·시도·이미지의 실제 삭제는 정리 작업이 한다. **v1(12/9)에는 정리 작업이 없어(#30) 행과 파일이 디스크에 남는다.** 같은 요청 키로 다시 보낸 업로드·다시 만들기도 `not_found`다 |
 
 `GET /blank-sets/{id}` 응답 예시(완료 시). **정답은 들어 있지 않다.**
 

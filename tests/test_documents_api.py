@@ -269,3 +269,98 @@ def test_upload_check_runs_under_root_path(tmp_path: Path) -> None:
     length = {"content-length": str(25 * 1024 * 1024)}
     status, code, reads = _unread_upload(tmp_path, length, root_path="/api")
     assert (status, code, reads) == (401, "unauthorized", 0)
+
+
+def _remake(c: TestClient, document_id: str, key: str, preset: str = "concept") -> Any:
+    return c.post(
+        f"/documents/{document_id}/blank-sets",
+        json={"preset": preset},
+        headers={"Idempotency-Key": key},
+    )
+
+
+def test_list_shows_only_my_documents_with_sets(tmp_path: Path, client: TestClient) -> None:
+    first = _upload(client, preset="vocab").json()
+    second = _upload(client, pdf=OTHER_PDF).json()
+    other_user = _db(_new_user)
+    with _client(tmp_path) as other:
+        other.cookies.set(COOKIE, _cookie(other_user))
+        _upload(other)
+        assert other.get("/documents").json()[0]["document_id"] not in (
+            first["document_id"],
+            second["document_id"],
+        )
+
+    res = client.get("/documents")
+    assert res.status_code == 200
+    listed = res.json()
+    assert [d["document_id"] for d in listed] == [second["document_id"], first["document_id"]]
+    (summary,) = listed[1]["blank_sets"]
+    assert summary["blank_set_id"] == first["blank_set_id"]
+    assert (summary["status"], summary["preset_applied"]) == ("queued", None)
+    assert set(summary) == {"blank_set_id", "preset_applied", "status", "created_at"}
+
+
+def test_remake_makes_new_set_once_per_key(client: TestClient, enqueued: list[uuid.UUID]) -> None:
+    uploaded = _upload(client).json()
+    key = str(uuid.uuid4())
+    res = _remake(client, uploaded["document_id"], key)
+    again = _remake(client, uploaded["document_id"], key)
+    assert res.status_code == again.status_code == 202
+    assert res.json() == again.json() and set(res.json()) == {"blank_set_id"}
+    remade, _ = _rows(res.json()["blank_set_id"])
+    first, _ = _rows(uploaded["blank_set_id"])
+    assert remade.document_id == first.document_id and remade.preset_requested == "concept"
+    assert enqueued == [first.id, remade.id]  # 같은 키의 두 번째 요청은 등록하지 않는다
+
+    different = _remake(client, uploaded["document_id"], key, preset="vocab")
+    assert (different.status_code, different.json()["error"]["code"]) == (422, "invalid_request")
+    new_key = _remake(client, uploaded["document_id"], str(uuid.uuid4()))
+    assert new_key.status_code == 202
+    # 업로드에 쓴 키를 다시 만들기에 보내면 지문이 달라 거절한다.
+    upload_key = str(uuid.uuid4())
+    assert _upload(client, upload_key).status_code == 202
+    reused = _remake(client, uploaded["document_id"], upload_key)
+    assert (reused.status_code, reused.json()["error"]["code"]) == (422, "invalid_request")
+
+
+def test_delete_hides_document_everywhere(tmp_path: Path, client: TestClient) -> None:
+    uploaded = _upload(client).json()
+    doc = uploaded["document_id"]
+    other_user = _db(_new_user)
+    with _client(tmp_path) as other:
+        other.cookies.set(COOKIE, _cookie(other_user))
+        assert other.delete(f"/documents/{doc}").status_code == 404  # 남의 문서
+        assert _remake(other, doc, str(uuid.uuid4())).status_code == 404
+
+    assert client.delete(f"/documents/{doc}").status_code == 204
+    assert client.get("/documents").json() == []
+    for res in (
+        client.get(f"/blank-sets/{uploaded['blank_set_id']}"),
+        _remake(client, doc, str(uuid.uuid4())),
+        client.delete(f"/documents/{doc}"),  # 이미 지운 문서
+        client.delete("/documents/not-a-uuid"),
+    ):
+        assert (res.status_code, res.json()["error"]["code"]) == (404, "not_found")
+    # 지운 뒤 같은 PDF를 올리면 새 문서가 된다(계약 4절).
+    assert _upload(client).json()["document_id"] != doc
+
+
+def test_list_hides_document_whose_set_was_removed(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def broken(_: uuid.UUID) -> None:
+        raise ConnectionError("redis down")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(documents, "enqueue", broken)
+        assert _upload(client).status_code == 503  # 문서는 남고 세트만 지워진다
+    assert client.get("/documents").json() == []
+
+
+def test_resent_upload_for_deleted_document_is_not_found(client: TestClient) -> None:
+    key = str(uuid.uuid4())
+    uploaded = _upload(client, key).json()
+    assert client.delete(f"/documents/{uploaded['document_id']}").status_code == 204
+    res = _upload(client, key)  # 응답을 잃은 첫 탭이 같은 키로 다시 보냄
+    assert (res.status_code, res.json()["error"]["code"]) == (404, "not_found")
