@@ -13,6 +13,10 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Mapped, mapped_column
 
+# 외래 키가 가리키는 테이블을 메타데이터에 올린다. 없으면 이 모델만 import한 프로세스(워커)의
+# flush가 NoReferencedTableError로 실패한다.
+import cloze.infra.db.documents  # noqa: F401
+import cloze.infra.db.users  # noqa: F401
 from cloze.infra.db import Base
 
 # 계약 2절 status 표. 워커가 오타나 계약에 없는 이름을 쓰면 DB가 바로 막는다.
@@ -38,7 +42,8 @@ class BlankSetRow(Base):
     document_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("documents.id"))
     requested_by: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"))
     idempotency_key: Mapped[str] = mapped_column(Text)
-    # 요청 내용의 지문(파일 sha256 + 방식). 같은 키에 다른 내용이 오면 거절하는 데 쓴다.
+    # 요청 내용의 지문. 업로드는 파일 sha256과 방식, 다시 만들기는 문서 ID와 방식(계약 2절).
+    # 같은 키에 다른 내용이 오면 거절하는 데 쓴다.
     request_hash: Mapped[str] = mapped_column(Text)
     preset_requested: Mapped[str] = mapped_column(Text)
     # 아래 다섯은 워커가 채운다(자동 모드 분석 결과, 기록용 버전).

@@ -34,7 +34,7 @@
 
 규칙 기반 선택기(`select/rule`)는 `ask_llm` 대신 문서 통계(`doc_stats`: 정규화한 단어의 빈도, 제목급 줄의 단어)를 받는다.
 
-`spans`의 칸 하나는 토큰 하나이거나, 같은 줄에서 id가 이어진 여러 토큰(구)이다. 규칙 기반 선택기와 Gemini 선택기 모두 구를 만든다. 게이트는 구를 받되 같은 줄에서 id가 이어지지 않거나 최대 길이([`MAX_PHRASE_TOKENS`](../../cloze/core/phrase.py))를 넘으면 `invalid_span`으로 버린다([선택 3절](selection-and-quality-gate.md#3-프롬프트-입력-형식)).
+`spans`의 칸 하나는 토큰 하나이거나, 같은 줄에서 id가 이어진 여러 토큰(구)이다. 규칙 기반 선택기와 Gemini 선택기 모두 구를 만든다. 게이트는 구를 받되 같은 줄에서 id가 이어지지 않거나 최대 길이([`MAX_PHRASE_TOKENS`](../../cloze/core/phrase.py))를 넘으면 `invalid_span`으로, 문장 조각이면(구를 끊는 조건, [#130](https://github.com/best-vibing/cloze/issues/130)) `phrase_break`로 버린다([선택 3절](selection-and-quality-gate.md#3-프롬프트-입력-형식)).
 
 추출 토큰(`Token`)과 선택기 출력(`Selection`)의 필드·허용값은 [`core/models.py`](../../cloze/core/models.py)가 기준이다. 선택기 출력의 `source`는 `gemini / rule`이며, 페이지 결과의 `selection.source`와는 구분한다(1.4절). 빈칸이 없을 때의 `none`은 파이프라인이 붙이며 `Selection` 모델에는 포함하지 않는다.
 
@@ -45,6 +45,8 @@
 글자색과 redact가 반환한 배경색을 채워야 한다.
 
 [`pipeline`](../../cloze/core/pipeline.py)의 `prepare`는 다시 만들기에 재사용할 페이지를 반환하고(L2), `analyze_document`는 워커가 페이지 생성 전에 저장할 자동 분석 결과를 반환한다. `build`는 완료된 페이지를 건너뛰고(L4), 페이지별 이전 토큰 ID와 호출 기록기가 적용된 `ask_llm_for`를 사용한다. 워커는 결과를 받은 순서대로 저장할 수 있다.
+
+`pipeline.analyze_document`는 호출자가 전달한 `count_tokens`를 [자동 분석기의 토큰 예산 검사](selection-and-quality-gate.md#1-자료-분석-제작-방식이-auto일-때)에 사용한다. 계산과 생성 호출의 기록은 호출자가 맡는다.
 
 `filter`가 문서 전체를 받는 이유: 머리글·바닥글은 여러 페이지에서 같은 위치에 반복되는 글로 판정하므로 한 페이지만 봐서는 알 수 없다. 기준을 넘는 위치 묶음은 모두 뺀다(두 장 모아찍기 PDF는 바닥글이 한 쪽에 두 번 나온다). 그렇게 확인된 바닥글 문구로 문서의 다른 곳(표지 등)에서 **줄 전체가 바닥글 구절로만 이루어져 있으면** 그 줄의 토큰도 `footer_phrase`로 뺀다. 본문 문장 속에 같은 구절이 나오면("Vibe coding is a way …") 학습 내용이므로 후보로 남긴다. 구절은 바닥글 줄을 구분 기호나 큰 간격으로 나눈 것이고, 토큰 두 개 이상인 구절만 맞춘다. 한 단어로 맞추면 본문의 정상 단어까지 빠지기 때문이다. 비교는 `word_key`(대소문자·앞뒤 부호·조사 무시)로 한다. 값과 규칙은 [`core/filter`](../../cloze/core/filter.py)가 기준이다.
 
@@ -66,9 +68,9 @@ Gemini 선택기는 선택적 키워드 `seed`와 `temperature`를 함께 넘긴
 | 오류 | 언제 | `pipeline`의 처리 | 작업 결과 |
 |---|---|---|---|
 | `LLMTransientError` | 5xx·408·타임아웃이 infra 재시도(3회) 뒤에도 계속되거나, 분당 한도 429가 대기 상한까지 계속됨([신뢰성 설계](reliability.md) 1·2절) | 잡지 않고 올려 보낸다 | 작업 재실행(끝난 페이지는 건너뜀) |
-| `LLMQuotaExhausted` (`LLMPermanentError`의 하위 타입) | 하루 한도 429, 또는 어느 한도인지 모르는 429가 대기 상한까지 계속됨 | `LLMPermanentError`와 같다. 하루 한도만 따로 다루는 처리는 [#120](https://github.com/best-vibing/cloze/issues/120) 다음 단계 | 계속 진행. 운영 경보를 즉시 보낸다 |
+| `LLMQuotaExhausted` (`LLMPermanentError`의 하위 타입) | 하루 한도 429, 또는 어느 한도인지 모르는 429가 대기 상한까지 계속됨 | `LLMPermanentError`와 같다. 하루 한도만 따로 다루는 처리(다음 세트, 사용자 안내)는 아직 없다([#120](https://github.com/best-vibing/cloze/issues/120) 후속) | 계속 진행. WARNING 로그 |
 | `LLMInvalidResponse` | 응답을 파싱할 수 없거나 스키마와 다름 | 검증 실패로 취급: 사유를 붙여 1회 재시도 → 규칙 기반 | 계속 진행 |
-| `LLMPermanentError` | 인증 실패, 설정 오류, 없는 모델 | 그 세트의 남은 페이지는 LLM을 부르지 않고 규칙 기반으로 만든다. 분석이면 기본 방식 | 계속 진행. 운영 경보를 즉시 보낸다 |
+| `LLMPermanentError` | 인증 실패, 설정 오류, 없는 모델 | 그 세트의 남은 페이지는 LLM을 부르지 않고 규칙 기반으로 만든다. 분석이면 기본 방식 | 계속 진행. ERROR 로그(경보 수단은 아직 없음, [신뢰성 설계](reliability.md) 1절) |
 
 #### 생성 시도 기록 (선택)
 
@@ -145,34 +147,35 @@ permanent로 전달한다. 종료는 자동 재시도하거나 생성 기록을 
 
 모든 ID는 무작위 UUID다. 작업 ID와 빈칸 세트 ID는 같다(ADR-006).
 
-**중복 요청 방지:** 세트를 만드는 두 요청(`POST /documents`, `POST /documents/{id}/blank-sets`)은 `Idempotency-Key` 헤더를 받는다. 클라이언트가 사용자 동작 한 번마다 UUID 하나를 만들어 보내고, 같은 키로 다시 오면 서버는 새로 만들지 않고 기존 세트를 돌려준다. 다시 만들기의 seed는 서버가 무작위로 정하므로, seed로는 중복 클릭을 막을 수 없기 때문이다. 같은 키에 **다른 내용**(다른 파일, 다른 방식)이 오면 `invalid_request`로 거절한다. 이를 위해 요청 내용의 지문(파일 sha256과 방식)을 세트에 함께 저장한다.
+**중복 요청 방지:** 세트를 만드는 두 요청(`POST /documents`, `POST /documents/{id}/blank-sets`)은 `Idempotency-Key` 헤더를 받는다. 클라이언트가 사용자 동작 한 번마다 UUID 하나를 만들어 보내고, 같은 키로 다시 오면 서버는 새로 만들지 않고 기존 세트를 돌려준다. 다시 만들기의 seed는 서버가 무작위로 정하므로, seed로는 중복 클릭을 막을 수 없기 때문이다. 같은 키에 **다른 내용**(다른 파일, 다른 방식)이 오면 `invalid_request`로 거절한다. 이를 위해 요청 내용의 지문(업로드는 파일 sha256과 방식, 다시 만들기는 문서 ID와 방식)을 세트에 함께 저장한다.
 
 | API | 요청 | 성공 응답 |
 |---|---|---|
 | `POST /auth/login` | `{login_id, password}` | `204`. 서명된 세션 쿠키(HttpOnly, Secure, SameSite=Lax, 7일 [가설]) 발급. 틀리면 `invalid_credentials` |
 | `POST /auth/logout` | — | `204`. 쿠키 삭제 |
-| `GET /images/{key}` | 쿼리 `exp`(만료 시각), `sig`(서명) | `200` 이미지. 서명이 맞고 만료 전이며, 요청자가 소유자이고 문서가 삭제 표시되지 않았을 때만. 아니면 `not_found` |
+| `GET /images/{key}` | 쿼리 `exp`(만료 시각), `sig`(서명) | `200` 가린 이미지(`image/webp`). 서명이 맞고 만료 전이며, 요청자가 소유자이고 문서가 삭제 표시되지 않았을 때만. 아니면 `not_found`. `blank_set_pages`에 있는 키만 내보내므로 원본 PDF·원본 쪽 이미지는 서명이 맞아도 `not_found` |
 | `POST /documents` | multipart: `file`, `preset`(기본 `auto`). 헤더 `Idempotency-Key` | `202` `{document_id, blank_set_id}`. 같은 사용자가 같은 PDF를 올리면 기존 `document_id`를 돌려준다 |
 | `POST /documents/{id}/blank-sets` | `{preset}`. 헤더 `Idempotency-Key` | `202` `{blank_set_id}`. 같은 요청 키면 기존 세트 ID |
-| `GET /documents` | — | `200` 내 문서 목록 `[{document_id, filename, blank_sets}]`. `blank_sets`는 그 문서의 세트 요약 배열(`blank_set_id`, `preset_applied`, `status`, `created_at`) |
+| `GET /documents` | — | `200` 내 문서 목록 `[{document_id, filename, blank_sets}]`. `blank_sets`는 그 문서의 세트 요약 배열(`blank_set_id`, `preset_applied`, `status`, `created_at`). 세트가 하나도 없는 문서(작업 등록에 실패해 세트를 지운 문서)는 넣지 않는다 |
 | `GET /blank-sets/{id}` | — | `200` 아래 예시. 폴링 겸용 |
 | `POST /blank-sets/{id}/attempts` | `{answers: {blank_id: 입력}}` | `200` `{attempt_id, results: {blank_id: correct / near / wrong}, score, after_reveal}`. 횟수 제한 없음 |
 | `GET /blank-sets/{id}/attempts` | — | `200` 내 시도 목록 `[{attempt_id, submitted_at, score, after_reveal, revealed_at}]`. 처음 풀이와 복습을 나눠 볼 때 쓴다 |
 | `POST /attempts/{id}/reveal` | — | `200` `{answers: {blank_id: 정답}}`. 제출한 시도라면 언제든. 공개 시각을 그 시도에 기록하므로 `GET`이 아니다(미리 불러오기나 새로고침으로 공개 기록이 생기지 않게) |
-| `DELETE /documents/{id}` | — | `204`. 삭제 표시(`deleted_at`)를 하고 바로 응답한다. 이후 목록·조회에서 보이지 않고, 세트·빈칸·시도·이미지의 실제 삭제는 정리 작업이 한다 |
+| `DELETE /documents/{id}` | — | `204`. 삭제 표시(`deleted_at`)를 하고 바로 응답한다. 이후 목록·조회에서 보이지 않고, 세트·빈칸·시도·이미지의 실제 삭제는 정리 작업이 한다. **v1(12/9)에는 정리 작업이 없어(#30) 행과 파일이 디스크에 남는다.** 같은 요청 키로 다시 보낸 업로드·다시 만들기도 `not_found`다 |
 
 `GET /blank-sets/{id}` 응답 예시(완료 시). **정답은 들어 있지 않다.**
 
 ```json
 {
   "blank_set_id": "6f1c…",
+  "document_id": "3b7d…",
   "status": "done",
   "progress": {"done": 12, "total": 12},
   "preset_requested": "auto",
   "preset_applied": "concept",
   "preset_reason": "강의 슬라이드로 보여 개념 용어 방식을 골랐어요",
   "pages": [
-    {"page_no": 1, "image_url": "https://…(짧게 만료되는 서명 URL)", "width_pt": 720, "height_pt": 540,
+    {"page_no": 1, "image_url": "/images/…?exp=…&sig=…(짧게 만료되는 서명 URL)", "width_pt": 720, "height_pt": 540,
      "blanks": [{"blank_id": "9a2e…", "order": 1, "bbox": [0.115, 0.305, 0.295, 0.355], "type": "term", "hint": "세포 소기관",
                  "style": {"font_size_ratio": 0.025, "font_color": "#1a1a1a", "bg_color": "#ffffff"}}]}
   ]
@@ -184,14 +187,15 @@ permanent로 전달한다. 종료는 자동 재시도하거나 생성 기록을 
 ```json
 {
   "blank_set_id": "6f1c…",
+  "document_id": "3b7d…",
   "status": "partial",
   "progress": {"done": 12, "total": 12},
   "preset_requested": "auto",
   "preset_applied": "concept",
   "preset_reason": "강의 슬라이드로 보여 개념 용어 방식을 골랐어요",
   "pages": [
-    {"page_no": 1, "image_url": "https://…", "width_pt": 720, "height_pt": 540, "blanks": [/* … */]},
-    {"page_no": 3, "image_url": "https://…", "width_pt": 720, "height_pt": 540, "blanks": [/* … */]}
+    {"page_no": 1, "image_url": "/images/…", "width_pt": 720, "height_pt": 540, "blanks": [/* … */]},
+    {"page_no": 3, "image_url": "/images/…", "width_pt": 720, "height_pt": 540, "blanks": [/* … */]}
   ]
 }
 ```
@@ -201,6 +205,7 @@ permanent로 전달한다. 종료는 자동 재시도하거나 생성 기록을 
 ```json
 {
   "blank_set_id": "6f1c…",
+  "document_id": "3b7d…",
   "status": "failed",
   "progress": {"done": 12, "total": 12},
   "preset_requested": "auto",
@@ -215,9 +220,11 @@ permanent로 전달한다. 종료는 자동 재시도하거나 생성 기록을 
 
 **계정 관리:** API가 아니라 CLI로 한다. 가입 엔드포인트는 없다(ADR-007). `create-user`(아이디·비밀번호·표시 이름), `set-password`(비밀번호 재설정, `session_version`을 올려 기존 세션을 끊음), `delete-user`(그 사용자의 문서에 삭제 표시 → 정리 작업이 실제 삭제, 세션도 바로 끊김).
 
-`image_url`은 API의 `/images/{key}?exp=…&sig=…` 경로이고, 짧게 만료된다(만료 시간은 [신뢰성 설계](reliability.md) 2절). 이미지를 불러오다 만료로 실패하면 프론트는 `GET /blank-sets/{id}`를 한 번 다시 불러 새 URL을 받는다.
+`image_url`은 API의 `/images/{key}?exp=…&sig=…` 경로(같은 주소의 상대 경로)이고, 짧게 만료된다(만료 시간은 [신뢰성 설계](reliability.md) 2절). 서명은 `{exp}:{key}`의 HMAC-SHA256이고 키는 설정 `CLOZE_IMAGE_SIGNING_KEY`다([`cloze/infra/signed_url.py`](../../cloze/infra/signed_url.py)). 이미지 응답의 브라우저 캐시는 주소가 만료될 때까지만(`Cache-Control: private, max-age=남은 초`). 이미지를 불러오다 만료로 실패하면 프론트는 `GET /blank-sets/{id}`를 한 번 다시 불러 새 URL을 받는다.
 
-`queued`·`running`일 때는 `pages`가 비어 있고 `progress`만 의미가 있다. `failed`일 때는 `error: {code, message}`가 들어가고 `pages`는 비어 있다.
+`document_id`는 모든 상태에 들어간다. 풀이 화면의 "다시 만들기"가 `POST /documents/{document_id}/blank-sets`를 부를 때 쓴다(#118). 응답 모양의 기준은 [`cloze/api/blank_sets.py`](../../cloze/api/blank_sets.py)의 `BlankSetOut`이다.
+
+`queued`·`running`일 때는 `pages`가 비어 있고 `progress`만 의미가 있다. `error` 키는 `failed`일 때만 있다. `failed`일 때는 `error: {code, message}`가 들어가고 `pages`는 비어 있다.
 
 `partial`일 때는 **실패한 쪽을 `pages`에서 뺀다.** 실패한 쪽은 가린 이미지가 없어서 화면이 그릴 수 없기 때문이다. 즉 `pages`는 "풀 수 있는 쪽"이고, 빠진 쪽은 `page_no`의 틈으로 알 수 있다(위 `partial` 예시에서 2쪽이 빠졌다).
 
@@ -255,12 +262,13 @@ permanent로 전달한다. 종료는 자동 재시도하거나 생성 기록을 
 | `file_too_large` | 413 | 파일 크기 상한 초과 |
 | `not_pdf` | 415 | MIME 시그니처가 PDF가 아님 |
 | `invalid_request` | 422 | 요청 값이 계약과 다름(없는 프리셋 값, 헤더 누락 등) |
-| `encrypted_pdf` | 422 | 암호화되었거나 JavaScript가 포함된 PDF |
+| `encrypted_pdf` | 422 | 암호화되었거나 JavaScript가 포함된 PDF. 열기 암호뿐 아니라 권한(소유자) 암호만 걸린 파일도 받지 않는다(본문 글자를 뽑아 빈칸을 만들기 때문). 메시지는 열기 암호·권한 제한·스크립트를 나눠 보여 준다 |
 | `too_many_pages` | 422 | 쪽수 상한 초과 |
 | `daily_limit_exceeded` | 429 | 사용자 하루 처리 쪽수 초과 |
 | `too_many_running` | 429 | 사용자의 진행 중 세트 수 초과 |
 | `too_many_login_attempts` | 429 | 로그인 실패가 짧은 시간에 반복됨 |
 | `service_limit_exceeded` | 503 | 서비스 전체의 하루 Gemini 호출 상한 초과. 작업을 등록하지 않고 거절한다 |
+| `queue_unavailable` | 503 | 작업 큐(Redis)에 등록하지 못함. 만든 세트를 지웠으므로 같은 `Idempotency-Key`로 다시 보내면 새로 만든다 |
 
 한도의 초기값은 [신뢰성 설계](reliability.md) 5절에 둔다.
 
@@ -283,9 +291,9 @@ users 1─N documents 1─N blank_sets 1─N blanks
 |---|---|---|
 | `users` | id, login_id(고유), password_hash, display_name, session_version, created_at | 계정은 팀이 CLI로 만든다. 비밀번호는 솔트를 붙인 느린 해시(scrypt 또는 Argon2)로만 저장한다. Google 로그인이 붙으면 외부 식별자 필드를 더한다 |
 | `documents` | id, owner_id, sha256, filename, page_count, size_bytes, source_key, created_at, expires_at, deleted_at | `(owner_id, sha256)` 고유는 **삭제 표시가 없는 행에만** 적용한다(부분 고유 인덱스 `WHERE deleted_at IS NULL`). 삭제한 뒤 같은 PDF를 올리면 새 문서가 된다. 같은 PDF가 거의 동시에 두 번 오면 늦은 쪽이 자기 파일을 지우고 먼저 들어간 문서를 쓴다. 원본은 파일 저장소의 `documents/{id}/source.pdf`(`source_key`)에 두고, 사용자가 붙인 `filename`은 경로에 쓰지 않는다. `size_bytes`는 사용자별 저장 용량 한도용(#28). 처리 상태 필드 없음(업로드 검사는 요청 안에서 끝난다) |
-| `pages` | (document_id, page_no, extract_version), 크기(pt), source, 원본 이미지 키, 토큰 JSON 키 | 같은 추출 버전이면 세트끼리 재사용 |
+| `pages` | (document_id, page_no, extract_version), width_pt·height_pt, source, image_key(원본 이미지), tokens_key(토큰 JSON) | 같은 추출 버전이면 세트끼리 재사용. 세트 조회는 세트의 `extract_version` 행에서 쪽 크기를 읽는다. 원본 이미지는 `/images`로 내보내지 않는다 |
 | `blank_sets` | id(= 작업 ID), document_id, requested_by, idempotency_key, request_hash, preset_requested, preset_applied, analysis, seed, model, prompt_version, extract_version, status, progress_done, progress_total, run_count, error_code, error_message, created_at, updated_at, finished_at | 상태의 유일한 기준. `(requested_by, idempotency_key)` 고유. `prompt_version`·`extract_version`은 기록용. `progress_done`·`progress_total`이 API의 `progress {done, total}`이다. `status`는 위 표의 다섯 값만 받는다(CHECK 제약). `run_count`는 실행 횟수, `updated_at`은 진행할 때마다 실제 시각(`clock_timestamp()`)으로 갱신 |
-| `blank_set_pages` | (set_id, page_no), 가린 이미지 키, selection_source, quality | 가린 이미지는 세트마다 다르다. 이 행이 있으면 그 페이지는 처리가 끝난 것(재실행 시 건너뜀) |
+| `blank_set_pages` | (set_id, page_no), image_key(가린 이미지, 고유), selection_source, quality | 가린 이미지는 세트마다 다르다. 이 행이 있으면 그 페이지는 처리가 끝난 것(재실행 시 건너뜀). 실패한 쪽은 행이 없다: 세트 조회의 `pages`는 이 행만 본다. 키 형식은 [`storage.redacted_key`](../../cloze/infra/storage.py) |
 | `blanks` | id(= `blank_id`), set_id, page_no, 순서, token_ids, bbox, type, hint, style, **answer(서버 전용)**, variants, answer_group | `token_ids`는 다시 만들기에서 "이미 쓴 단어"를 알려 주는 데 쓴다 |
 | `attempts` | id, set_id, user_id, submitted_at, answers, results, score, after_reveal, revealed_at | `after_reveal`: 같은 세트에서 정답을 본 뒤의 시도인지. 처음 풀이와 복습을 나눠 꺼내기 위한 필드 |
-| `llm_calls` | id, set_id, page_no(분석이면 없음), kind(`analyze`/`select`), 시도 번호, model, 결과(`ok`/`invalid`/`transient`/`permanent`), latency_ms, 입력·출력 토큰 수, created_at | 서비스 전체 비용 상한 집계, 운영 지표(지연·비용·실패율)의 원자료 |
+| `llm_calls` | id, set_id, page_no(분석이면 없음), kind(`analyze`/`select`), 시도 번호, model, 결과(`ok`/`invalid`/`transient`/`permanent`/`quota`), latency_ms, 입력·출력 토큰 수, created_at | 서비스 전체 비용 상한 집계, 운영 지표(지연·비용·실패율)의 원자료 |
