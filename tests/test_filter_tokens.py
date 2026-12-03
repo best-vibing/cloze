@@ -33,6 +33,20 @@ def test_stopwords_are_excluded(text: str) -> None:
     assert token_reason(text, include_numbers=False) == "stopword"
 
 
+# 실제 강의자료(Lec11, 규칙 기반)에서 빈칸으로 뽑혔던 기능어. 2026-12-02 실측에서 211칸 중 33칸.
+@pytest.mark.parametrize(
+    "text", ["있습니다", "합니다.", "됩니다", "입니다", "대한", "위한", "Every"]
+)
+def test_function_words_from_lecture_slides_are_excluded(text: str) -> None:
+    assert token_reason(text, include_numbers=False) == "stopword"
+
+
+# 높임 어미 규칙이 내용어를 지우지 않는다. "대한민국"처럼 불용어로 시작하는 말도 남는다.
+@pytest.mark.parametrize("text", ["역전파", "대한민국", "데이터", "사용자"])
+def test_content_words_are_kept(text: str) -> None:
+    assert token_reason(text, include_numbers=False) is None
+
+
 @pytest.mark.parametrize("text", ["ab", "x", "AI", "물"])
 def test_short_words_are_excluded(text: str) -> None:
     assert token_reason(text, include_numbers=False) == "too_short"

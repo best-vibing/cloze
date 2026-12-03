@@ -12,6 +12,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any, Literal
 
+from pydantic import ValidationError
 from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -24,7 +25,7 @@ from cloze.core.pipeline import analyze_document as analyze
 from cloze.core.redact import encode_webp
 from cloze.core.select.gemini import PROMPT_VERSION
 from cloze.infra.db.blank_sets import BlankSetRow
-from cloze.infra.db.blanks import BlankRow, save_page_blanks
+from cloze.infra.db.blanks import save_page_blanks
 from cloze.infra.db.documents import DocumentRow
 from cloze.infra.db.llm_calls import LLMCallRow
 from cloze.infra.db.pages import BlankSetPageRow, PageRow
@@ -94,9 +95,13 @@ async def run_set(
 
 
 async def _save_calls(sessions: Sessions, calls: list[LLMCallRow]) -> None:
-    async with sessions() as session:
-        session.add_all(calls)
-        await session.commit()
+    # finally에서 부른다. 여기서 던지면 처리가 실패한 원래 예외가 가려진다.
+    try:
+        async with sessions() as session:
+            session.add_all(calls)
+            await session.commit()
+    except Exception:
+        logger.exception("llm_calls %d건 저장 실패", len(calls))
 
 
 async def _process(
@@ -140,17 +145,7 @@ async def _process(
     if blank_set.preset_requested == "auto" and analysis is None:
         # 재실행 때 다시 부르면 LLM 결과가 달라져 쪽마다 방식이 섞일 수 있다(3절 7번).
         analysis = await analyze(pages, asker("analyze", None))
-        async with sessions() as session:
-            preset = analysis.get("preset")
-            applied = preset if preset in PRESETS else "concept"
-            await session.execute(
-                update(BlankSetRow)
-                .where(BlankSetRow.id == set_id)
-                .values(analysis=analysis, preset_applied=applied)
-            )
-            session.add_all(calls)
-            calls.clear()
-            await session.commit()
+        analysis = await _save_analysis(sessions, set_id, analysis, calls)
     elif blank_set.preset_requested != "auto":
         analysis = None
 
@@ -161,25 +156,67 @@ async def _process(
         skip = set(done)
     policy = Policy(preset=blank_set.preset_requested, seed=blank_set.seed)  # type: ignore[arg-type]
     by_no = {page.tokens.page.page_no: page for page in pages}
-    avoid = await _avoid_ids(sessions, blank_set)
-    results = build(pages, policy, asker, skip_pages=skip, analysis=analysis, avoid_ids=avoid)
+    results = build(pages, policy, asker, skip_pages=skip, analysis=analysis, avoid_ids={})
     async for result in results:
-        async with sessions() as session:
-            # 재배달로 두 실행이 겹쳐도 같은 세트의 쪽 저장은 한 번에 하나씩 한다. merge(조회 후
-            # 넣기)와 빈칸 지우고 다시 넣기가 고유 키에 걸리지 않게 한다.
-            await session.get(BlankSetRow, set_id, with_for_update=True)
-            if await _document_deleted(session, document.id):
-                await _finish(session, set_id, "failed", "document_deleted")
-                await session.commit()
-                return
-            await _save_page(session, storage, set_id, document.id, result, by_no[result.page_no])
-            session.add_all(calls)
-            calls.clear()
-            await session.commit()
+        page = by_no[result.page_no]
+        if not await _commit_page(sessions, storage, set_id, document.id, result, page, calls):
+            return
 
     async with sessions() as session:
         await _finish(session, set_id, "done")
         await session.commit()
+
+
+async def _commit_page(
+    sessions: Sessions,
+    storage: LocalStorage,
+    set_id: uuid.UUID,
+    document_id: uuid.UUID,
+    result: PageResult,
+    page: PreparedPage,
+    calls: list[LLMCallRow],
+) -> bool:
+    """한 쪽을 저장하고 커밋한다. 세트가 이미 끝났거나 문서가 지워졌으면 False(멈춘다)."""
+    async with sessions() as session:
+        # 재배달로 두 실행이 겹쳐도 같은 세트의 쪽 저장은 한 번에 하나씩 한다. merge(조회 후
+        # 넣기)와 빈칸 지우고 다시 넣기가 고유 키에 걸리지 않게 한다.
+        locked = await session.get(BlankSetRow, set_id, with_for_update=True)
+        if locked is None or locked.status in FINAL:
+            return False  # 겹쳐 돌던 다른 실행이 이미 끝냈다
+        if await _document_deleted(session, document_id):
+            await _finish(session, set_id, "failed", "document_deleted")
+            await session.commit()
+            return False
+        await _save_page(session, storage, set_id, document_id, result, page)
+        session.add_all(calls)
+        await session.commit()
+    calls.clear()  # 커밋이 실패하면 finally의 _save_calls가 다시 저장한다
+    return True
+
+
+async def _save_analysis(
+    sessions: Sessions, set_id: uuid.UUID, analysis: dict[str, Any], calls: list[LLMCallRow]
+) -> dict[str, Any]:
+    """분석을 저장하고, 이 세트가 쓸 분석을 돌려준다."""
+    async with sessions() as session:
+        preset = analysis.get("preset")
+        applied = preset if preset in PRESETS else "concept"
+        # 겹친 실행이 먼저 저장했으면 덮어쓰지 않고 그 분석을 쓴다.
+        saved = await session.scalar(
+            update(BlankSetRow)
+            .where(BlankSetRow.id == set_id, BlankSetRow.analysis.is_(None))
+            .values(analysis=analysis, preset_applied=applied)
+            .returning(BlankSetRow.id)
+        )
+        if saved is None:
+            stored = await session.scalar(
+                select(BlankSetRow.analysis).where(BlankSetRow.id == set_id)
+            )
+            analysis = stored or analysis
+        session.add_all(calls)
+        await session.commit()
+    calls.clear()  # 커밋이 실패하면 finally의 _save_calls가 다시 저장한다
+    return analysis
 
 
 async def _saved_tokens(
@@ -207,30 +244,11 @@ async def _saved_tokens(
             PageTokens.model_validate_json(await asyncio.to_thread(storage.read, key))
             for key in keys
         ]
-    except FileNotFoundError:
+    except (FileNotFoundError, ValidationError):
+        # 파일이 없거나 깨졌으면(PageTokens 모양이 바뀌었는데 EXTRACT_VERSION을 안 올린 경우 등)
+        # 처음부터 추출한다. 던지면 이 문서로 만드는 세트가 매번 실패한다.
+        logger.warning("문서 %s 토큰 저장본을 못 읽어 다시 추출한다", document.id, exc_info=True)
         return None
-
-
-async def _avoid_ids(sessions: Sessions, blank_set: BlankSetRow) -> dict[int, set[int]]:
-    """다시 만들기(#54): 같은 문서의 먼저 만든 세트가 쓴 token id를 쪽별로 모은다.
-
-    token id는 추출 버전 안에서만 같은 글자를 가리키므로 같은 버전의 세트만 본다.
-    나중에 만든 세트는 빼서, 재실행 사이에 다른 세트가 끝나도 피할 목록이 바뀌지 않게 한다.
-    """
-    async with sessions() as session:
-        rows = await session.execute(
-            select(BlankRow.page_no, BlankRow.token_ids)
-            .join(BlankSetRow, BlankSetRow.id == BlankRow.set_id)
-            .where(
-                BlankSetRow.document_id == blank_set.document_id,
-                BlankSetRow.extract_version == EXTRACT_VERSION,
-                BlankSetRow.created_at < blank_set.created_at,
-            )
-        )
-    avoid: dict[int, set[int]] = {}
-    for page_no, token_ids in rows:
-        avoid.setdefault(page_no, set()).update(token_ids)
-    return avoid
 
 
 async def _document_deleted(session: AsyncSession, document_id: uuid.UUID) -> bool:
@@ -257,7 +275,8 @@ async def _save_page(
     saved = await session.get(PageRow, (document_id, number, EXTRACT_VERSION))
     if saved is None:
         tokens = page.tokens.model_dump_json().encode()
-        await asyncio.to_thread(storage.put, image_key, encode_webp(page.image))
+        # 인코딩까지 스레드에서 한다. 인자로 넘기면 이벤트 루프에서 먼저 계산된다.
+        await asyncio.to_thread(lambda: storage.put(image_key, encode_webp(page.image)))
         await asyncio.to_thread(storage.put, tokens_key, tokens)
         info = page.tokens.page
         await session.execute(
@@ -307,8 +326,9 @@ async def _finish(
     session: AsyncSession, set_id: uuid.UUID, status: str, code: str | None = None
 ) -> None:
     # 메시지는 비워 둔다. 조회 API가 코드별 기본 문장을 채운다(#127).
+    # 끝 상태는 한 번만 정한다. 겹쳐 돌던 실행이 done을 partial로 덮어쓰지 않게 한다.
     await session.execute(
         update(BlankSetRow)
-        .where(BlankSetRow.id == set_id)
+        .where(BlankSetRow.id == set_id, BlankSetRow.status.not_in(FINAL))
         .values(status=status, error_code=code, finished_at=func.clock_timestamp())
     )

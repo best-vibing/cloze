@@ -5,7 +5,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pydantic import BaseModel, SecretStr
 
-from cloze.api.app import create_app
+from cloze.api.app import SECURITY_HEADERS, create_app
 from cloze.api.errors import STATUS, ApiError
 from cloze.config import Settings
 
@@ -42,6 +42,12 @@ def client(tmp_path: Path) -> TestClient:
     return TestClient(make_app(tmp_path / "no-frontend"))
 
 
+def test_health(tmp_path: Path) -> None:
+    res = client(tmp_path).get("/health")
+    assert res.status_code == 200
+    assert res.json() == {"status": "ok"}
+
+
 def test_unknown_path_is_not_found_shape(tmp_path: Path) -> None:
     res = client(tmp_path).get("/nope")
     assert res.status_code == 404
@@ -74,10 +80,30 @@ def test_serves_static_files_after_api_routes(tmp_path: Path) -> None:
     (tmp_path / "index.html").write_text("<h1>cloze</h1>", encoding="utf-8")
     c = TestClient(make_app(tmp_path))
     assert "cloze" in c.get("/").text
-    # create_app 안에서 등록한 라우트(/docs)가 "/" 마운트보다 먼저 잡힌다.
+    # create_app 안에서 등록한 라우트(/health)가 "/" 마운트보다 먼저 잡힌다.
     # 테스트가 뒤에 붙인 /boom은 마운트에 가려지므로, 라우터는 create_app 안에 붙여야 한다.
-    assert "swagger" in c.get("/docs").text.lower()
+    assert c.get("/health").json() == {"status": "ok"}
     assert c.get("/nope").json()["error"]["code"] == "not_found"
+
+
+def test_api_docs_are_not_served(tmp_path: Path) -> None:
+    c = client(tmp_path)
+    for path in ("/docs", "/redoc", "/openapi.json"):
+        assert c.get(path).status_code == 404
+
+
+def test_security_headers_on_every_response(tmp_path: Path) -> None:
+    (tmp_path / "index.html").write_text("<h1>cloze</h1>", encoding="utf-8")
+    c = TestClient(make_app(tmp_path))
+    responses = [
+        c.get("/"),  # 웹 페이지
+        c.get("/health"),  # API
+        c.get("/boom"),  # 오류 응답
+        c.post("/echo", json={"n": 1}),  # Origin 검사가 미들웨어에서 바로 돌려보낸 응답
+    ]
+    for res in responses:
+        for name, value in SECURITY_HEADERS.items():
+            assert res.headers[name] == value, (res.request.url, name)
 
 
 def test_status_table_matches_contract() -> None:
