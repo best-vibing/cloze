@@ -15,12 +15,17 @@
   import AttemptHistory from "./AttemptHistory.svelte";
   import BlankPage from "./BlankPage.svelte";
   import { blockedByIme, trackComposition } from "./ime.js";
-  import { STATUS_LABEL, actionErrorMessage, canResend, fallbackMessage } from "./messages.js";
+  import {
+    STATUS_LABEL,
+    actionErrorMessage,
+    canResend,
+    fallbackMessage,
+    lookupErrorMessage,
+  } from "./messages.js";
 
   let { setId } = $props();
 
   const POLL_MS = 2000;
-  const NETWORK = "연결에 문제가 있어요. 잠시 후 다시 시도해 주세요.";
 
   let blankSet = $state(null);
   let problem = $state("");
@@ -58,7 +63,7 @@
         }
       } catch (e) {
         // 서버 문장(message)은 텍스트로만 넣는다. Svelte {…}는 HTML로 해석하지 않는다.
-        problem = e instanceof ApiError ? e.message : NETWORK;
+        problem = lookupErrorMessage(e);
         // 401·404는 다시 물어봐도 같으니 멈춘다. 401이면 로그인한 뒤 resume()이 다시 시작한다.
         if (e instanceof ApiError && e.status < 500) {
           halted = true;
@@ -127,7 +132,7 @@
         if (!isRunning(set)) blankSet = set;
         problem = "";
       } catch (e) {
-        problem = e instanceof ApiError ? e.message : NETWORK;
+        problem = lookupErrorMessage(e);
         imagesHalted = isUnauthorized(e);
       }
       // 주소가 그대로이거나 쪽이 사라졌으면 <img>가 다시 받지 않으므로, 기다리지 않고 바로 오류로 보인다.
