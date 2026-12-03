@@ -135,23 +135,39 @@ async def _try_gemini(
 
     for _ in range(2):
         previous = None
-        try:
-            selection = await select_gemini(
-                page, candidates, policy, record_response, avoid=avoid, retry=feedback
-            )
-        except LLMPermanentError as error:
-            _log_permanent_failure(error, page.page.page_no)
-            return None, attempts, _fallback_reason(error)
-        except LLMInvalidResponse as error:
-            reason = str(error)
-        else:
-            result = apply_gate(page, candidates, selection, policy)
-            if result.passed:
-                return result, attempts, None
-            reasons = sorted({item.reason for item in result.rejected})
-            reason = f"survival_ratio={result.quality['survival_ratio']:.3f}; {', '.join(reasons)}"
+        result, reason, stopped = await _gemini_pass(
+            page, candidates, policy, record_response, avoid, feedback
+        )
+        if result is not None or stopped is not None:
+            return result, attempts, stopped
         feedback = RetryFeedback(previous_response=dict(previous or {}), reason=reason)
     return None, attempts, None
+
+
+async def _gemini_pass(
+    page: PageTokens,
+    candidates: PageCandidates,
+    policy: Policy,
+    ask: AskSelectorLLM,
+    avoid: set[int],
+    feedback: RetryFeedback | None,
+) -> tuple[GateResult | None, str, FallbackReason | None]:
+    try:
+        selection = await select_gemini(page, candidates, policy, ask, avoid=avoid, retry=feedback)
+    except LLMPermanentError as error:
+        _log_permanent_failure(error, page.page.page_no)
+        return None, "", _fallback_reason(error)
+    except LLMInvalidResponse as error:
+        return None, str(error), None
+    result = apply_gate(page, candidates, selection, policy)
+    if result.passed:
+        return result, "", None
+    reasons = sorted({item.reason for item in result.rejected})
+    return (
+        None,
+        f"survival_ratio={result.quality['survival_ratio']:.3f}; {', '.join(reasons)}",
+        None,
+    )
 
 
 def _fallback_reason(error: LLMPermanentError) -> FallbackReason:
@@ -247,18 +263,29 @@ async def build(
             yield await asyncio.to_thread(_page_result, page, options, None, "none", 0, stopped)
             continue
         avoid = avoid_ids.get(number, set())
-        gate, attempts = None, 0
-        if ask_llm_for is not None and stopped is None:
-            gate, attempts, stopped = await _try_gemini(
-                page.tokens, options, applied, ask_llm_for("select", number), avoid
-            )
-        if gate is not None:
-            yield await asyncio.to_thread(
-                _page_result, page, options, gate, "gemini", attempts, stopped
-            )
-            continue
-        selection = await asyncio.to_thread(
-            select_rule, page.tokens, options, applied, avoid, stats
+        gate, attempts, stopped = await _select_with_gemini(
+            page.tokens, options, applied, ask_llm_for, avoid, stopped
         )
-        gate = apply_gate(page.tokens, options, selection, applied)
-        yield await asyncio.to_thread(_page_result, page, options, gate, "rule", attempts, stopped)
+        source: SelectionSource = "gemini"
+        if gate is None:
+            source = "rule"
+            selection = await asyncio.to_thread(
+                select_rule, page.tokens, options, applied, avoid, stats
+            )
+            gate = apply_gate(page.tokens, options, selection, applied)
+        yield await asyncio.to_thread(_page_result, page, options, gate, source, attempts, stopped)
+
+
+async def _select_with_gemini(
+    page: PageTokens,
+    candidates: PageCandidates,
+    policy: Policy,
+    ask_llm_for: Callable[[Literal["select"], int], AskSelectorLLM] | None,
+    avoid: set[int],
+    stopped: FallbackReason | None,
+) -> tuple[GateResult | None, int, FallbackReason | None]:
+    if ask_llm_for is None or stopped is not None:
+        return None, 0, stopped
+    return await _try_gemini(
+        page, candidates, policy, ask_llm_for("select", page.page.page_no), avoid
+    )
