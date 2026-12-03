@@ -11,9 +11,9 @@
 | Gemini 5xx·408·타임아웃·네트워크 | `infra/gemini` | 대기 시간을 점점 늘리며(지수 백오프 + 무작위 지연) 같은 호출을 재시도. 최초 포함 최대 3회 [가설] |
 | Gemini 429 분당 한도(RPM·TPM), 또는 어느 한도인지 모름 | `infra/gemini` | 응답의 `RetryInfo.retryDelay`만큼(없으면 지수 백오프) 기다린 뒤 재시도. 횟수와 대기 합계 상한은 [`Settings.gemini_rate_limit_*`](../../cloze/config.py). 끝내 실패하면 분당 한도는 `LLMTransientError`, 모르는 한도는 하루 한도로 보고 `LLMQuotaExhausted` [확인, 무료 등급 실측]. 모르는 한도로 끝난 경우는 아래 한도 플래그를 `Settings.gemini_unknown_quota_block_s`(기본 15분 [가설]) 동안 세운다 |
 | Gemini 429 하루 한도(RPD) | `infra/gemini` → 파이프라인 | `QuotaFailure.quotaId`에 `PerDay`가 있으면 재시도하지 않고 `LLMQuotaExhausted`(`LLMPermanentError`의 하위 타입)로 올린다([`infra/gemini`](../../cloze/infra/gemini.py)). 파이프라인은 아래 영구 오류 줄과 같이 처리하고, 그만 부른 쪽부터 `PageResult.fallback_reason`에 `llm_quota`를 싣는다([`core/pipeline`](../../cloze/core/pipeline.py), 회귀 테스트 [`test_pipeline.py`](../../tests/test_pipeline.py)). 하루 한도는 프로젝트·모델마다 세고 태평양 시간 자정에 초기화된다(출처의 Rate limits) [가설: 하루 한도 응답은 아직 실측하지 못함. 실측은 하지 않기로 함, [#148](https://github.com/best-vibing/cloze/issues/148)] |
-| 한도 플래그(위 두 줄의 `LLMQuotaExhausted` 뒤) | `infra/gemini` | 생성 요청이 `LLMQuotaExhausted`로 끝나면 모델 이름을 키로 플래그를 세운다. 만료는 하루 한도면 다음 태평양 시간(`America/Los_Angeles`) 자정, 모르는 한도면 위의 짧은 시간이다. 만료 전의 `ask_llm`은 전송 없이 바로 `LLMQuotaExhausted`를 올리고 `on_attempt`도 부르지 않는다(실제 요청이 아니므로 `llm_calls`에 남지 않는다). `count_tokens`는 막지 않는다. 그래서 다음 세트와, 자동 분석이 한도에 걸린 세트의 쪽 선택도 Gemini를 부르지 않고 규칙 기반으로 간다. 저장소는 주입받는다([`QuotaFlagStore`](../../cloze/infra/gemini.py)). 주지 않으면 그 클라이언트만 쓰는 메모리 저장소(CLI·테스트용)다. 워커가 여러 프로세스에서 플래그를 함께 보는 저장소는 [`RedisQuotaFlagStore`](../../cloze/infra/quota_flags.py)다. 키 `cloze:gemini:quota:<모델 이름>`에 만료 시각을 두고 같은 시각까지 TTL을 걸며, 늦은 만료를 남기는 비교와 쓰기는 Lua 스크립트 하나로 원자적으로 한다. Redis가 멈추거나 끊기면 0.5초 [가설] 안에 포기하고 재시도하지 않으며, 플래그가 없는 것으로 보고 Gemini를 부른다(예외를 올리지 않고 WARNING 로그에 예외 종류만 남긴다). 워커에 연결하는 일은 [#52](https://github.com/best-vibing/cloze/issues/52)(PR #146) 뒤 후속 작업이다. 테스트 [`test_gemini_quota_flag.py`](../../tests/test_gemini_quota_flag.py)(서머타임 시작·종료일 포함), [`test_quota_flags_redis.py`](../../tests/test_quota_flags_redis.py)(실제 Redis. CI는 Redis를 함께 띄운다) |
+| 한도 플래그(위 두 줄의 `LLMQuotaExhausted` 뒤) | `infra/gemini` | 생성 요청이 `LLMQuotaExhausted`로 끝나면 모델 이름을 키로 플래그를 세운다. 만료는 하루 한도면 다음 태평양 시간(`America/Los_Angeles`) 자정, 모르는 한도면 위의 짧은 시간이다. 만료 전의 `ask_llm`은 전송 없이 바로 `LLMQuotaExhausted`를 올리고 `on_attempt`도 부르지 않는다(실제 요청이 아니므로 `llm_calls`에 남지 않는다). 재시도를 기다리던 요청도 다시 보내기 전에 플래그를 보고, 그사이 다른 요청이 플래그를 세웠으면 더 보내지 않고 `LLMQuotaExhausted`로 끝난다. `count_tokens`는 막지 않는다. 그래서 다음 세트와, 자동 분석이 한도에 걸린 세트의 쪽 선택도 Gemini를 부르지 않고 규칙 기반으로 간다. 저장소는 주입받는다([`QuotaFlagStore`](../../cloze/infra/gemini.py)). 주지 않으면 그 클라이언트만 쓰는 메모리 저장소(CLI·테스트용)다. 워커가 여러 프로세스에서 플래그를 함께 보는 저장소는 [`RedisQuotaFlagStore`](../../cloze/infra/quota_flags.py)다. 키 `cloze:gemini:quota:<모델 이름>`에 만료 시각을 두고 같은 시각까지 TTL을 걸며, 늦은 만료를 남기는 비교와 쓰기는 Lua 스크립트 하나로 원자적으로 한다. Redis가 멈추거나 끊기면 0.5초 [가설] 안에 포기하고 재시도하지 않으며, 플래그가 없는 것으로 보고 Gemini를 부른다(예외를 올리지 않고 WARNING 로그에 예외 종류만 남긴다). 워커에 연결하는 일은 [#52](https://github.com/best-vibing/cloze/issues/52)(PR #146) 뒤 후속 작업이다. 테스트 [`test_gemini_quota_flag.py`](../../tests/test_gemini_quota_flag.py)(서머타임 시작·종료일 포함), [`test_quota_flags_redis.py`](../../tests/test_quota_flags_redis.py)(실제 Redis. CI는 Redis를 함께 띄운다) |
 | 위 재시도가 모두 실패, 네트워크 끊김 | `SimpleRetryMiddleware` | `LLMTransientError` 같은 일시적 오류 예외를 던지면 같은 인자로 작업을 다시 보냄. `retry_on_error=True` 라벨이 붙은 작업에만 적용 [확인]. 몇 번까지 다시 할지는 1.1의 `run_count`가 정한다. 재실행 시 끝난 페이지는 건너뛴다(3절 5번) |
-| 인증 실패·설정 오류·없는 모델 | 파이프라인 내부 | `LLMPermanentError`. 그 세트의 남은 페이지는 규칙 기반 선택기로 만든다(분석이면 기본 방식). 운영 경보 수단은 아직 없어서, Gemini를 그만 부르기로 한 쪽에서 세트마다 로그를 한 번 남긴다(하루 한도는 WARNING, 그 밖은 ERROR. [`core/pipeline`](../../cloze/core/pipeline.py)). 그만 부른 쪽부터 `PageResult.fallback_reason`에 `llm_unavailable`을 싣는다. 자료 분석 단계의 실패는 기본 방식으로 넘어가며 예외 종류만 WARNING 로그로 남기고, 사용자에게 나가는 이유(`preset_reason`)는 고정 문장이다([`core/analyze`](../../cloze/core/analyze.py)의 `CALL_FAILED_REASON`). 다시 해도 같으므로 재시도하지 않는다. "LLM 장애로 서비스가 멈추지 않는다"는 원칙을 따른다 |
+| 인증 실패·설정 오류·없는 모델 | 파이프라인 내부 | `LLMPermanentError`. 그 세트의 남은 페이지는 규칙 기반 선택기로 만든다(분석이면 기본 방식). 운영 경보 수단은 아직 없어서, Gemini를 그만 부르기로 한 쪽에서 세트마다 로그를 한 번 남긴다(하루 한도는 WARNING, 그 밖은 ERROR. [`core/pipeline`](../../cloze/core/pipeline.py)). 그만 부른 쪽부터 `PageResult.fallback_reason`에 `llm_unavailable`을 싣는다. 자료 분석 단계의 실패(응답 형식·허용값 오류 포함)는 기본 방식으로 넘어가며 예외 종류만 WARNING 로그로 남기고, 사용자에게 나가는 이유(`preset_reason`)는 고정 문장이다([`core/analyze`](../../cloze/core/analyze.py)의 `CALL_FAILED_REASON`). 다시 해도 같으므로 재시도하지 않는다. "LLM 장애로 서비스가 멈추지 않는다"는 원칙을 따른다 |
 | Gemini 응답이 검증 실패, 응답 불량(`LLMInvalidResponse`) | 파이프라인 내부 | 오류를 붙여 1회 재시도 → 규칙 기반 폴백. **예외를 던지지 않는다**(던지면 미들웨어가 작업 전체를 다시 돌린다) |
 | OCR 인식 실패, 잘못된 파일 | 파이프라인 내부 | 상태 `failed` + 사유 기록. 재시도할 의미가 없으므로 예외를 던지지 않음 |
 | 자료 분석 실패 | 파이프라인 내부 | 기본 방식으로 진행하고 사유 기록([선택·품질 게이트](selection-and-quality-gate.md) 1절). 예외를 던지지 않음 |
@@ -33,6 +33,17 @@
 3. 일시적 오류(`LLMTransientError`)나 작업 제한 시간 초과가 나면, `run_count`가 상한에 닿았으면 `failed`(`processing_failed`)로 기록하고 정상 종료한다. 아니면 예외를 다시 던져 재시도에 맡긴다. 미들웨어의 재시도 횟수는 이 상한보다 크게 둬서 판단을 Postgres 쪽이 하게 한다.
 4. 정리 작업이 `queued`·`running`인 채로 `updated_at`이 30분 [가설] 넘게 멈춘 세트를 찾는다. Redis에서 작업이 사라진 경우(AOF가 저장하기 전의 재시작 등)다. 다시 등록하고, `run_count`가 상한이면 `failed`로 끝낸다. 같은 정리 작업이 DB 행이 없는 원본 파일(저장 뒤 DB 기록에 실패한 업로드)도 지운다. **재등록은 정리 작업 한 곳에서만 한다.** 워커 작업은 재등록하지 않는다. 정리 작업은 스케줄러 한 개가 주기적으로 등록한다([ADR-011](../decisions/ADR-011-periodic-jobs-scheduler.md)).
 
+   **v1(12/9 시연)에는 정리 작업이 없다(#30).** 세트가 `running`·`queued`에 멈춘 채 진행률이 오르지 않으면(워커가 죽은 뒤 새 업로드가 없어 재배달이 일어나지 않는 경우 등) 사람이 보고 아래 명령으로 다시 등록한다. 끝 상태인 세트는 건너뛰고, 횟수 상한은 다시 받은 워커가 `run_count`로 판단한다. `--older-than`은 고르면서 `updated_at`을 지금으로 바꾸므로, 곧바로 다시 돌려도 같은 세트를 또 등록하지 않는다. 세트 ID로 돌리면 시간 조건이 없어 돌릴 때마다 등록한다. 등록이 중간에 실패하면 등록하지 못한 세트 ID를 출력하고 1로 끝나므로, 그 ID로 다시 실행한다.
+
+   ```
+   uv run python -m cloze.worker.requeue <세트 ID>         # 화면이나 로그에서 본 세트
+   uv run python -m cloze.worker.requeue --older-than 30   # 30분 넘게 멈춘 queued·running 전부
+   ```
+
+   `queued` 세트의 `updated_at`은 만든 시각이다. 워커 하나가 8분짜리 세트를 차례로 처리하면 정상적으로 기다리는 세트도 금방 기준을 넘는다. `--older-than`을 쓰기 전에 대기열 길이(`redis-cli xlen taskiq`)와 워커 로그로 워커가 실제로 멈췄는지 먼저 본다. `running` 세트는 작업 제한 시간(8분)과 재배달 대기(15분)를 지나도 진행률이 그대로면 멈춘 것이다.
+
+   시연 기기의 compose에서는 `docker compose exec worker` 뒤에 붙여 실행한다.
+
 ## 2. 시간 설정 (초기값)
 
 | 설정 | 초기값 | 근거 |
@@ -42,7 +53,7 @@
 | 작업 제한 시간 (Taskiq `timeout` 라벨) | 8분 | 30쪽 처리 시간을 측정한 뒤 조정 |
 | `idle_timeout` (RedisStreamBroker) | 15분 | 기본값은 `600000`(밀리초, 10분). 이 시간 동안 ack가 없으면 `XAUTOCLAIM`으로 다른 워커가 넘겨받는다 [확인]. 단, **그 뒤 새 작업이 들어올 때** 넘겨받는다 [확인, [PR #91](https://github.com/best-vibing/cloze/pull/91)]. 같은 워커가 재시작하면 바로 다시 읽는다([ADR-013](../decisions/ADR-013-fast-redelivery-with-run-limit.md)) |
 | Gemini 호출당 타임아웃 | 60초 | [설정 기본값](../../cloze/config.py). 실측 후 조정 |
-| 이미지 서명 URL 만료 | 15분 [가설] | 만료되면 프론트가 세트를 다시 조회해 새 URL을 받는다 |
+| 이미지 서명 URL 만료 | 15분 [가설] | 만료되면 프론트가 세트를 다시 조회해 새 URL을 받는다. 설정 `CLOZE_IMAGE_URL_TTL_S`(기본 900) |
 
 **규칙: 작업 제한 시간 < `idle_timeout`.** `idle_timeout`이 지나면 워커가 살아서 아직 처리 중이어도 작업이 다른 워커에 다시 넘어가 두 번 실행된다(장시간 작업에서 실제로 보고된 사례) [확인]. 30쪽 처리가 8분을 넘는 것으로 측정되면 작업을 페이지 묶음 단위로 쪼갠다.
 

@@ -51,7 +51,8 @@ def test_terminal_table_shows_counts_and_words(
     lines = capsys.readouterr().out.splitlines()
     assert lines[0] == "page | candidates / selected | words"
     assert len(lines) == 4
-    assert "Gradient" in lines[1]
+    # 제목에만 있는 Gradient Descent는 뒤로 가므로(#40) 굵은 본문 용어로 확인한다.
+    assert "Momentum" in lines[1]
 
 
 def test_same_seed_writes_same_output(tmp_path: Path) -> None:
@@ -92,7 +93,9 @@ def test_mask_json_lists_blanks_in_order(tmp_path: Path) -> None:
     assert page["page"]["page_no"] == 1
     blanks = page["blanks"]
     assert [blank["order"] for blank in blanks] == list(range(1, len(blanks) + 1))
-    assert "Gradient Descent" in [blank["answer"] for blank in blanks]  # 제목의 구 빈칸
+    # 예전에는 제목의 구 Gradient Descent를 확인했다. 제목에만 있는 단어는 뒤로 가서(#40)
+    # fixture에 구 칸이 없어졌으므로, 구 정답을 잇는 규칙은 test_answers_*에서 확인한다.
+    assert "Momentum" in [blank["answer"] for blank in blanks]
     for blank in blanks:
         assert set(blank) == {"order", "answer", "bbox", "bg_color"}
         assert all(0.0 <= value <= 1.0 for value in blank["bbox"])
@@ -105,6 +108,9 @@ def test_answers_drop_edge_punctuation_but_keep_josa() -> None:
     spans = [[first["class."]], [first["fitting."]], [first["Momentum"]]]
     selection = Selection(spans=spans, slots=[Slot()] * 3, source="rule")
     assert _answers(pages[0], selection) == ["class", "fitting", "Momentum"]
+    # 구 칸은 토큰 원문을 공백으로 잇는다.
+    phrase = Selection(spans=[[first["Gradient"], first["Descent"]]], slots=[Slot()], source="rule")
+    assert _answers(pages[0], phrase) == ["Gradient Descent"]
     # 한국어 조사는 떼지 않는다(v1은 어절 단위). 채점이 조사를 떼고도 맞게 판정한다.
     selection = Selection(spans=[[third["역전파는"]]], slots=[Slot()], source="rule")
     assert _answers(pages[2], selection) == ["역전파는"]
