@@ -20,12 +20,16 @@ STOPWORDS_EN = frozenset(
     "during each few for from had has have her here him his how into its may more most much "
     "not now off one only other our out over should some such than that the their them then "
     "there these they this those through too under until upon very was were what when where "
-    "which while who whom why will with would you your".split()
+    "which while who whom why will with would you your every".split()
 )
 STOPWORDS_KO = frozenset(
     "것 것은 것이 것을 수 등 및 또는 그리고 그러나 하지만 또한 이것 그것 저것 이는 그는 이런 그런 "
-    "저런 있다 없다 하다 된다 한다 이다 있는 없는 하는 되는 같은 때문 위해 통해 대해 따라".split()
+    "저런 있다 없다 하다 된다 한다 이다 있는 없는 하는 되는 같은 때문 위해 통해 대해 따라 "
+    "대한 위한 통한 관한 의한 따른".split()
 )
+# 높임 종결 어미(있습니다·합니다·됩니다·입니다…). 강의자료 문장 끝마다 나와 빈도 점수가 높아지지만
+# 문제로 낼 가치가 없다. 목록 대신 끝말로 거른다. [가설] "-니다"로 끝나는 내용어는 드물다.
+POLITE_ENDING_KO = "니다"
 # 긴 조사를 먼저 떼도록 길이순으로 둔다.
 JOSA_KO = tuple(
     sorted(
@@ -266,6 +270,8 @@ def _shape_reason(word: str) -> ExcludeReason | None:
 def _word_reason(word: str) -> ExcludeReason | None:
     key = normalize_ko(word).casefold()
     if key in STOPWORDS_EN or key in STOPWORDS_KO:
+        return "stopword"
+    if _HANGUL.search(key) and key.endswith(POLITE_ENDING_KO):
         return "stopword"
     return _length_reason(key)
 

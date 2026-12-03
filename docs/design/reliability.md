@@ -33,6 +33,17 @@
 3. 일시적 오류(`LLMTransientError`)나 작업 제한 시간 초과가 나면, `run_count`가 상한에 닿았으면 `failed`(`processing_failed`)로 기록하고 정상 종료한다. 아니면 예외를 다시 던져 재시도에 맡긴다. 미들웨어의 재시도 횟수는 이 상한보다 크게 둬서 판단을 Postgres 쪽이 하게 한다.
 4. 정리 작업이 `queued`·`running`인 채로 `updated_at`이 30분 [가설] 넘게 멈춘 세트를 찾는다. Redis에서 작업이 사라진 경우(AOF가 저장하기 전의 재시작 등)다. 다시 등록하고, `run_count`가 상한이면 `failed`로 끝낸다. 같은 정리 작업이 DB 행이 없는 원본 파일(저장 뒤 DB 기록에 실패한 업로드)도 지운다. **재등록은 정리 작업 한 곳에서만 한다.** 워커 작업은 재등록하지 않는다. 정리 작업은 스케줄러 한 개가 주기적으로 등록한다([ADR-011](../decisions/ADR-011-periodic-jobs-scheduler.md)).
 
+   **v1(12/9 시연)에는 정리 작업이 없다(#30).** 세트가 `running`·`queued`에 멈춘 채 진행률이 오르지 않으면(워커가 죽은 뒤 새 업로드가 없어 재배달이 일어나지 않는 경우 등) 사람이 보고 아래 명령으로 다시 등록한다. 끝 상태인 세트는 건너뛰고, 횟수 상한은 다시 받은 워커가 `run_count`로 판단한다. `--older-than`은 고르면서 `updated_at`을 지금으로 바꾸므로, 곧바로 다시 돌려도 같은 세트를 또 등록하지 않는다. 세트 ID로 돌리면 시간 조건이 없어 돌릴 때마다 등록한다. 등록이 중간에 실패하면 등록하지 못한 세트 ID를 출력하고 1로 끝나므로, 그 ID로 다시 실행한다.
+
+   ```
+   uv run python -m cloze.worker.requeue <세트 ID>         # 화면이나 로그에서 본 세트
+   uv run python -m cloze.worker.requeue --older-than 30   # 30분 넘게 멈춘 queued·running 전부
+   ```
+
+   `queued` 세트의 `updated_at`은 만든 시각이다. 워커 하나가 8분짜리 세트를 차례로 처리하면 정상적으로 기다리는 세트도 금방 기준을 넘는다. `--older-than`을 쓰기 전에 대기열 길이(`redis-cli xlen taskiq`)와 워커 로그로 워커가 실제로 멈췄는지 먼저 본다. `running` 세트는 작업 제한 시간(8분)과 재배달 대기(15분)를 지나도 진행률이 그대로면 멈춘 것이다.
+
+   시연 기기의 compose에서는 `docker compose exec worker` 뒤에 붙여 실행한다.
+
 ## 2. 시간 설정 (초기값)
 
 | 설정 | 초기값 | 근거 |
@@ -42,7 +53,7 @@
 | 작업 제한 시간 (Taskiq `timeout` 라벨) | 8분 | 30쪽 처리 시간을 측정한 뒤 조정 |
 | `idle_timeout` (RedisStreamBroker) | 15분 | 기본값은 `600000`(밀리초, 10분). 이 시간 동안 ack가 없으면 `XAUTOCLAIM`으로 다른 워커가 넘겨받는다 [확인]. 단, **그 뒤 새 작업이 들어올 때** 넘겨받는다 [확인, [PR #91](https://github.com/best-vibing/cloze/pull/91)]. 같은 워커가 재시작하면 바로 다시 읽는다([ADR-013](../decisions/ADR-013-fast-redelivery-with-run-limit.md)) |
 | Gemini 호출당 타임아웃 | 60초 | [설정 기본값](../../cloze/config.py). 실측 후 조정 |
-| 이미지 서명 URL 만료 | 15분 [가설] | 만료되면 프론트가 세트를 다시 조회해 새 URL을 받는다 |
+| 이미지 서명 URL 만료 | 15분 [가설] | 만료되면 프론트가 세트를 다시 조회해 새 URL을 받는다. 설정 `CLOZE_IMAGE_URL_TTL_S`(기본 900) |
 
 **규칙: 작업 제한 시간 < `idle_timeout`.** `idle_timeout`이 지나면 워커가 살아서 아직 처리 중이어도 작업이 다른 워커에 다시 넘어가 두 번 실행된다(장시간 작업에서 실제로 보고된 사례) [확인]. 30쪽 처리가 8분을 넘는 것으로 측정되면 작업을 페이지 묶음 단위로 쪼갠다.
 
