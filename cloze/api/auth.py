@@ -100,11 +100,19 @@ def _secret(request: Request) -> bytes:
 Db = Annotated[AsyncSession, Depends(db_session)]
 
 
-async def current_user(request: Request, db: Db) -> UserRow:
-    unauthorized = ApiError("unauthorized", "로그인이 필요해요.")
+def signed_session(request: Request) -> dict[str, Any] | None:
+    """쿠키 서명과 만료만 본다(DB 조회 없음). 본문을 읽기 전 미들웨어도 쓴다."""
     token = request.cookies.get(COOKIE)
     payload = unsign(token, _secret(request)) if token else None
     if payload is None or payload["exp"] < time.time():
+        return None
+    return payload
+
+
+async def current_user(request: Request, db: Db) -> UserRow:
+    unauthorized = ApiError("unauthorized", "로그인이 필요해요.")
+    payload = signed_session(request)
+    if payload is None:
         raise unauthorized
     user = await get_user(db, uuid.UUID(payload["uid"]))
     if user is None or user.session_version != payload["ver"]:
