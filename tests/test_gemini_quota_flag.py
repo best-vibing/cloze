@@ -156,6 +156,57 @@ def test_unknown_429_blocks_briefly_then_calls_again() -> None:
     assert [record.outcome for record in records] == ["ok"]
 
 
+def test_waiting_request_stops_when_another_client_sets_the_flag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A가 모르는 429로 기다리는 동안 B가 하루 한도로 플래그를 세우면 A는 더 보내지 않는다."""
+    store = MemoryQuotaFlagStore()
+    waiting, waiting_transport, _, _ = make_client(
+        [errors.APIError(429, {}), '{"ok":true}'], store=store
+    )
+    other, other_transport, _, _ = make_client([per_day_429()], store=store)
+    set_until = AsyncMock(side_effect=store.set_until)
+    monkeypatch.setattr(store, "set_until", set_until)
+    other_results: list[Exception] = []
+
+    async def other_sets_flag_while_waiting(_delay: float) -> None:
+        try:
+            await other.ask_llm("prompt", SCHEMA)
+        except LLMQuotaExhausted as error:
+            other_results.append(error)
+
+    monkeypatch.setattr(gemini, "_rate_limit_delay", other_sets_flag_while_waiting)
+    records: list[LLMAttempt] = []
+
+    result = ask(waiting, records)
+
+    assert isinstance(result, LLMQuotaExhausted)
+    assert len(other_results) == 1
+    other_transport.generate.assert_awaited_once()
+    waiting_transport.generate.assert_awaited_once()
+    assert [record.outcome for record in records] == ["transient"]
+    # 플래그 때문에 멈춘 A는 플래그를 다시 세우지 않는다. B의 하루 한도 플래그만 남는다.
+    set_until.assert_awaited_once()
+    assert stored_until(store) == datetime(2026, 11, 30, 8, 0, tzinfo=UTC)
+
+
+def test_count_tokens_retry_ignores_flag_set_while_waiting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """count_tokens는 재시도 대기 중에 플래그가 서도 막지 않는다."""
+    client, transport, _, store = make_client([])
+    transport.count_tokens = AsyncMock(side_effect=[errors.APIError(429, {}), 7])
+
+    async def flag_while_waiting(_delay: float) -> None:
+        await store.set_until(MODEL, NOW + timedelta(hours=1))
+
+    monkeypatch.setattr(gemini, "_rate_limit_delay", flag_while_waiting)
+
+    assert asyncio.run(client.count_tokens("prompt")) == 7
+    assert transport.count_tokens.await_count == 2
+    assert stored_until(store) == NOW + timedelta(hours=1)
+
+
 def test_count_tokens_is_not_blocked_by_flag() -> None:
     store = MemoryQuotaFlagStore()
     asyncio.run(store.set_until(MODEL, NOW + timedelta(hours=1)))
