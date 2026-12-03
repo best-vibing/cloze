@@ -1,7 +1,7 @@
 """blank_sets.fallback_reason
 
 Revision ID: 3f8a6c1d2b7e
-Revises: 7b2e5c1a9d40
+Revises: 4c8f2a6d1e57
 Create Date: 2026-12-02 10:00:00.000000
 """
 
@@ -11,7 +11,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = "3f8a6c1d2b7e"
-down_revision: str | Sequence[str] | None = "7b2e5c1a9d40"
+down_revision: str | Sequence[str] | None = "4c8f2a6d1e57"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
