@@ -12,7 +12,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request, Response
 from fastapi.staticfiles import StaticFiles
 
-from cloze.api import auth, blank_sets, documents, errors
+from cloze.api import attempts, auth, blank_sets, documents, errors
 from cloze.config import Settings, load_settings
 from cloze.infra.db import make_engine, make_sessionmaker
 from cloze.infra.storage import LocalStorage
@@ -125,6 +125,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(auth.router)
     app.include_router(documents.router)
     app.include_router(blank_sets.router)
+    app.include_router(attempts.router)
 
     @app.get("/health")
     async def health() -> dict[str, str]:
