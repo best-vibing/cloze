@@ -12,6 +12,7 @@ STATUS: dict[str, int] = {
     "forbidden_origin": 403,
     "not_found": 404,
     "not_ready": 409,
+    "login_id_taken": 409,
     "file_too_large": 413,
     "not_pdf": 415,
     "invalid_request": 422,
@@ -20,6 +21,7 @@ STATUS: dict[str, int] = {
     "daily_limit_exceeded": 429,
     "too_many_running": 429,
     "too_many_login_attempts": 429,
+    "too_many_signup_attempts": 429,
     "service_limit_exceeded": 503,
     "queue_unavailable": 503,
 }

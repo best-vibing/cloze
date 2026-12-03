@@ -154,6 +154,8 @@ permanent로 전달한다. 종료는 자동 재시도하거나 생성 기록을 
 | API | 요청 | 성공 응답 |
 |---|---|---|
 | `POST /auth/login` | `{login_id, password}` | `204`. 서명된 세션 쿠키(HttpOnly, Secure, SameSite=Lax, 7일 [가설]) 발급. 틀리면 `invalid_credentials` |
+| `GET /auth/signup` | 없음 | 회원가입이 활성화됐으면 `204`, 비활성화 상태이면 `404` |
+| `POST /auth/signup` | `{login_id, display_name, password}` | `201 {login_id}`. 가입 후 로그인으로 세션을 발급받는다. 중복 아이디는 `login_id_taken` |
 | `POST /auth/logout` | — | `204`. 쿠키 삭제 |
 | `GET /images/{key}` | 쿼리 `exp`(만료 시각), `sig`(서명) | `200` 가린 이미지(`image/webp`). 서명이 맞고 만료 전이며, 요청자가 소유자이고 문서가 삭제 표시되지 않았을 때만. 아니면 `not_found`. `blank_set_pages`에 있는 키만 내보내므로 원본 PDF·원본 쪽 이미지는 서명이 맞아도 `not_found` |
 | `POST /documents` | multipart: `file`, `preset`(기본 `auto`). 헤더 `Idempotency-Key` | `202` `{document_id, blank_set_id}`. 같은 사용자가 같은 PDF를 올리면 기존 `document_id`를 돌려준다 |
@@ -221,9 +223,9 @@ permanent로 전달한다. 종료는 자동 재시도하거나 생성 기록을 
 }
 ```
 
-**인증:** 웹 페이지와 `POST /auth/login` 외의 모든 API와 `/images`는 세션 쿠키가 필요하다(없으면 `unauthorized`). 서버는 요청마다 사용자가 존재하고 쿠키의 `session_version`이 맞는지 확인한다. 상태를 바꾸는 요청은 `Origin`이 자기 주소(설정 `CLOZE_PUBLIC_ORIGIN`)일 때만 받는다(CSRF 방어). 헤더가 없거나 다르면 `forbidden_origin`. 쿠키의 Secure 속성은 설정 `COOKIE_SECURE`(기본 켬)로 로컬 개발에서만 끌 수 있다.
+**인증:** 웹 페이지, 헬스 체크, `/auth/login`, 활성화된 `/auth/signup`은 세션 없이 접근할 수 있다. 인증이 필요한 요청은 서버가 사용자의 존재와 쿠키의 `session_version`을 확인한다. 상태를 바꾸는 요청은 `Origin`이 자기 주소(설정 `CLOZE_PUBLIC_ORIGIN`)일 때만 받는다(CSRF 방어). 헤더가 없거나 다르면 `forbidden_origin`. 쿠키의 Secure 속성은 설정 `COOKIE_SECURE`(기본 켬)로 로컬 개발에서만 끌 수 있다.
 
-**계정 관리:** API가 아니라 CLI로 한다. 가입 엔드포인트는 없다(ADR-007). `create-user`(아이디·비밀번호·표시 이름), `set-password`(비밀번호 재설정, `session_version`을 올려 기존 세션을 끊음), `delete-user`(그 사용자의 문서에 삭제 표시 → 정리 작업이 실제 삭제, 세션도 바로 끊김).
+**계정 관리:** 기본값은 CLI 발급이다([ADR-014](../decisions/ADR-014-optional-web-signup.md)). `CLOZE_SIGNUP_ENABLED=true`로 회원가입을 켜면 IP별 가입 시도를 제한한다. 횟수는 `CLOZE_SIGNUP_LIMIT`, 시간은 초 단위의 `CLOZE_SIGNUP_WINDOW_S`로 설정하며 기본값은 [설정 코드](../../cloze/config.py)를 따른다. 운영 Compose에서는 신뢰한 게이트웨이가 전달한 클라이언트 IP를 사용한다. 전달 헤더가 없으면 직접 연결 주소를 사용하므로 같은 프록시를 거치는 요청이 한도를 공유한다. 가입 아이디는 대소문자를 구분하고 영문·숫자·밑줄·하이픈 3~64자다. 표시 이름은 앞뒤 공백을 제외하고 1~64자, 비밀번호는 8~256자이며 공백을 보존한다. CLI의 `create-user`는 아이디·비밀번호·표시 이름으로 계정을 만들고, `set-password`는 비밀번호를 재설정하면서 기존 세션을 끊는다.
 
 `fallback_reason`(`null`·`"llm_quota"`·`"llm_unavailable"`)은 모든 상태에 들어간다([#148](https://github.com/best-vibing/cloze/issues/148)). Gemini를 하루 한도나 영구 오류로 그만 부르고 규칙 기반으로 만든 쪽이 그 세트에 있으면 그 이유이고, 없으면 `null`이다. 서버는 코드값만 내보내고 화면 문구는 프론트가 코드별로 정한다. 워커가 쪽 결과(1.4 아래)에서 처음 나온 값을 저장하고, 재실행해도 지우거나 바꾸지 않는다. 재실행은 끝난 쪽을 건너뛰어 그 쪽의 이유를 다시 알 수 없기 때문이다([`cloze/worker/run.py`](../../cloze/worker/run.py)의 `_save_fallback_reason`).
 
@@ -266,6 +268,7 @@ permanent로 전달한다. 종료는 자동 재시도하거나 생성 기록을 
 | `forbidden_origin` | 403 | 상태를 바꾸는 요청의 `Origin`이 없거나 서비스 주소가 아님(CSRF 방어) |
 | `not_found` | 404 | 없는 리소스, **또는 남의 리소스**(존재 여부를 숨긴다, ADR-006) |
 | `not_ready` | 409 | 아직 처리 중인 세트에 답안 제출 |
+| `login_id_taken` | 409 | 이미 등록된 아이디 |
 | `file_too_large` | 413 | 파일 크기 상한 초과 |
 | `not_pdf` | 415 | MIME 시그니처가 PDF가 아님 |
 | `invalid_request` | 422 | 요청 값이 계약과 다름(없는 프리셋 값, 헤더 누락 등) |
@@ -274,6 +277,7 @@ permanent로 전달한다. 종료는 자동 재시도하거나 생성 기록을 
 | `daily_limit_exceeded` | 429 | 사용자 하루 처리 쪽수 초과 |
 | `too_many_running` | 429 | 사용자의 진행 중 세트 수 초과 |
 | `too_many_login_attempts` | 429 | 로그인 실패가 짧은 시간에 반복됨 |
+| `too_many_signup_attempts` | 429 | 같은 IP의 가입 시도가 짧은 시간에 반복됨 |
 | `service_limit_exceeded` | 503 | 서비스 전체의 하루 Gemini 호출 상한 초과. 작업을 등록하지 않고 거절한다 |
 | `queue_unavailable` | 503 | 작업 큐(Redis)에 등록하지 못함. 만든 세트를 지웠으므로 같은 `Idempotency-Key`로 다시 보내면 새로 만든다 |
 
@@ -296,7 +300,7 @@ users 1─N documents 1─N blank_sets 1─N blanks
 
 | 테이블 | 주요 필드 | 메모 |
 |---|---|---|
-| `users` | id, login_id(고유), password_hash, display_name, session_version, created_at | 계정은 팀이 CLI로 만든다. 비밀번호는 솔트를 붙인 느린 해시(scrypt 또는 Argon2)로만 저장한다. Google 로그인이 붙으면 외부 식별자 필드를 더한다 |
+| `users` | id, login_id(고유), password_hash, display_name, session_version, created_at | CLI 발급과 활성화된 웹 회원가입이 같은 테이블을 쓴다. 비밀번호는 솔트를 붙인 scrypt 해시로만 저장한다 |
 | `documents` | id, owner_id, sha256, filename, page_count, size_bytes, source_key, created_at, expires_at, deleted_at | `(owner_id, sha256)` 고유는 **삭제 표시가 없는 행에만** 적용한다(부분 고유 인덱스 `WHERE deleted_at IS NULL`). 삭제한 뒤 같은 PDF를 올리면 새 문서가 된다. 같은 PDF가 거의 동시에 두 번 오면 늦은 쪽이 자기 파일을 지우고 먼저 들어간 문서를 쓴다. 원본은 파일 저장소의 `documents/{id}/source.pdf`(`source_key`)에 두고, 사용자가 붙인 `filename`은 경로에 쓰지 않는다. `size_bytes`는 사용자별 저장 용량 한도용(#28). 처리 상태 필드 없음(업로드 검사는 요청 안에서 끝난다) |
 | `pages` | (document_id, page_no, extract_version), width_pt·height_pt, source, image_key(원본 이미지), tokens_key(토큰 JSON) | 같은 추출 버전이면 세트끼리 재사용. 세트 조회는 세트의 `extract_version` 행에서 쪽 크기를 읽는다. 원본 이미지는 `/images`로 내보내지 않는다 |
 | `blank_sets` | id(= 작업 ID), document_id, requested_by, idempotency_key, request_hash, preset_requested, preset_applied, analysis, seed, model, prompt_version, extract_version, status, progress_done, progress_total, run_count, error_code, error_message, fallback_reason, created_at, updated_at, finished_at | 상태의 유일한 기준. `(requested_by, idempotency_key)` 고유. `prompt_version`·`extract_version`은 기록용. `progress_done`·`progress_total`이 API의 `progress {done, total}`이다. `status`는 위 표의 다섯 값만, `fallback_reason`은 `null`·`llm_quota`·`llm_unavailable`만 받는다(CHECK 제약, 2절). `run_count`는 실행 횟수, `updated_at`은 진행할 때마다 실제 시각(`clock_timestamp()`)으로 갱신 |
