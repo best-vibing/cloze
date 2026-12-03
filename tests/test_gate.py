@@ -176,7 +176,8 @@ def test_zero_target(words: tuple[str, ...]) -> None:
     ],
 )
 def test_clean_generated_text(hint: str, kept: str | None) -> None:
-    page = page_with("Mitochondria")
+    # 변형 답은 페이지 글에 나와야 남는다. 형식 검사만 보려고 후보 단어를 페이지에 둔다.
+    page = page_with("Mitochondria", "ATP", "motors", "units", "bodies", "engines", "organelles")
     chosen = selection(20)
     chosen.slots[0] = Slot(
         hint=hint,
@@ -200,6 +201,14 @@ def test_clean_generated_text(hint: str, kept: str | None) -> None:
     result = apply_gate(page, candidates(page), chosen, Policy(seed=1, density=100))
     assert result.blanks[0].hint == kept
     assert result.blanks[0].variants == ["ATP", "motors", "units", "bodies", "engines"]
+
+
+def test_variants_not_in_page_text_are_dropped() -> None:
+    page = page_with("Mitochondria", "ATP", "powerhouse")
+    chosen = selection(20)
+    chosen.slots[0] = Slot(variants=["ATP", "powerhouse", "엉뚱한 말", "ATP synthase"])
+    result = apply_gate(page, candidates(page), chosen, Policy(seed=1, density=100))
+    assert result.blanks[0].variants == ["ATP", "powerhouse"]
 
 
 def line(*lines: tuple[str, ...]) -> PageTokens:

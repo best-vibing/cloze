@@ -264,6 +264,7 @@ def _build_blanks(
     ordered = sorted(accepted, key=lambda item: (item[0][0].line_id, item[0][0].bbox[0]))
     blanks: list[GateBlank] = []
     groups: dict[UnitKey, int] = {}
+    source = " ".join(_answer_key(token.text) for token in page.tokens)
     for unit, slot in ordered:
         key = answer_unit_key(unit)
         if covered[key] != len(occurrences[key]) or covered[key] > MAX_ANSWER_LOCATIONS:
@@ -271,7 +272,7 @@ def _build_blanks(
             continue
         order = len(blanks)
         group = groups.setdefault(key, order) if covered[key] > 1 else None
-        blanks.append(_build_blank(page.page, unit, slot, order, group))
+        blanks.append(_build_blank(page.page, unit, slot, order, group, source))
     return blanks
 
 
@@ -281,10 +282,11 @@ def _build_blank(
     slot: Slot,
     order: int,
     group: int | None,
+    source: str,
 ) -> GateBlank:
     # 구 정답은 토큰마다 앞뒤 부호를 떼고 공백으로 잇는다(CLI _answers와 같은 규칙).
     answer = " ".join(strip_punctuation(token.text) for token in unit)
-    variants = _clean_variants(slot.variants, answer)
+    variants = _clean_variants(slot.variants, answer, source)
     hint = (slot.hint or "").strip()
     if not _plain_text(hint, 60) or any(
         _contains_answer(hint, value) for value in (answer, *variants)
@@ -307,13 +309,16 @@ def _contains_answer(hint: str, answer: str) -> bool:
     return normalize(answer) in normalize(hint) or _answer_key(answer) in _answer_key(hint)
 
 
-def _clean_variants(values: list[str], answer: str) -> list[str]:
+def _clean_variants(values: list[str], answer: str, source: str) -> list[str]:
+    """형식을 거른 뒤, 페이지 글(source, 토큰별 정규화 키를 공백으로 이은 것)에 나오는 것만 남긴다.
+    Gemini가 지어낸 말이 정답으로 인정되지 않게 하려는 것이다."""
     variants: list[str] = []
+    padded = f" {source} "
     seen = {_answer_key(answer)}
     for value in values:
         value = value.strip()
         key = _answer_key(value)
-        if len(key) > 1 and key not in seen and _plain_text(value, 40):
+        if len(key) > 1 and key not in seen and _plain_text(value, 40) and f" {key} " in padded:
             seen.add(key)
             variants.append(value)
             if len(variants) == 5:
