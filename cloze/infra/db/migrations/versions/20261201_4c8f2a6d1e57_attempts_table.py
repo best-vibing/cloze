@@ -1,7 +1,7 @@
 """attempts table
 
 Revision ID: 4c8f2a6d1e57
-Revises: e1d44cacfe4c
+Revises: 7b2e5c1a9d40
 Create Date: 2026-12-01 10:00:00.000000
 """
 
@@ -12,7 +12,7 @@ from alembic import op
 from sqlalchemy.dialects import postgresql
 
 revision: str = "4c8f2a6d1e57"
-down_revision: str | Sequence[str] | None = "e1d44cacfe4c"
+down_revision: str | Sequence[str] | None = "7b2e5c1a9d40"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
