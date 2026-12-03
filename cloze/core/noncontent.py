@@ -130,7 +130,7 @@ def _wrapped_subtitle(lines: list[Line]) -> bool:
     left = [min(token.bbox[0] for token in line) for line in lines]
     return (
         (all(_centered(line) for line in lines) or max(left) - min(left) <= 0.015)
-        and _text(upper).split()[-1] in {"and", "or", "및", "또는", "&"}
+        and not {"and", "or", "및", "또는", "&"}.isdisjoint(_text(upper).split())
         and 0 <= _top(lower) - _bottom(upper) <= 0.015
         and math.isclose(_size(upper), _size(lower), rel_tol=0.02)
     )
