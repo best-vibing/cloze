@@ -12,6 +12,7 @@ from fastapi import Depends
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
 from sqlalchemy.exc import OperationalError
+from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 from cloze.api.app import create_app
 from cloze.api.auth import COOKIE, LoginLimiter, current_user, sign, unsign
@@ -149,6 +150,37 @@ def test_signup_rate_limit_is_separate_from_login(signup_client: TestClient, log
     assert response.status_code == 429
     assert response.json()["error"]["code"] == "too_many_signup_attempts"
     assert _login(signup_client, login_id) == 204
+
+
+@pytest.mark.parametrize("trusted", [True, False])
+def test_signup_uses_forwarded_ip_only_from_gateway(
+    tmp_path: Path, login_id: str, trusted: bool
+) -> None:
+    settings = _settings(tmp_path)
+    settings.signup_enabled = True
+    gateway = "172.30.89.1"
+    app = create_app(settings)
+    app.add_middleware(ProxyHeadersMiddleware, trusted_hosts=gateway)
+    with TestClient(
+        app,
+        headers={"Origin": ORIGIN},
+        backend_options={"loop_factory": asyncio.SelectorEventLoop},
+        client=(gateway if trusted else "172.30.89.2", 50000),
+    ) as client:
+        body = {"login_id": login_id, "display_name": "Name", "password": "a password"}
+        for _ in range(5):
+            response = client.post(
+                "/auth/signup", json=body, headers={"X-Forwarded-For": "203.0.113.1"}
+            )
+            assert response.status_code == 409
+        same_client = client.post(
+            "/auth/signup", json=body, headers={"X-Forwarded-For": "203.0.113.1"}
+        )
+        assert same_client.status_code == 429
+        different_client = client.post(
+            "/auth/signup", json=body, headers={"X-Forwarded-For": "203.0.113.2"}
+        )
+        assert different_client.status_code == (409 if trusted else 429)
 
 
 def test_sign_round_trip_and_tamper() -> None:

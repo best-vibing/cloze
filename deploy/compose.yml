@@ -51,6 +51,10 @@ services:
 
   api:
     <<: *app
+    environment:
+      CLOZE_STORAGE_DIR: /data/storage
+      # uvicorn은 호스트 프록시가 들어오는 게이트웨이 한 주소의 전달 헤더만 신뢰한다.
+      FORWARDED_ALLOW_IPS: "${CLOZE_PROXY_GATEWAY:-172.30.89.1}"
     # 127.0.0.1에만 연다. 바깥 노출은 호스트의 Tailscale(Serve·Funnel)이 맡는다.
     ports:
       - "127.0.0.1:8000:8000"
@@ -78,6 +82,13 @@ services:
       redis:
         condition: service_healthy
     restart: unless-stopped
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: "${CLOZE_PROXY_SUBNET:-172.30.89.0/24}"
+          gateway: "${CLOZE_PROXY_GATEWAY:-172.30.89.1}"
 
 volumes:
   pgdata:
