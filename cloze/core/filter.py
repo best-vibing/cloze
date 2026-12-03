@@ -105,6 +105,16 @@ def _document_reasons(pages: list[PageTokens]) -> dict[_Key, ExcludeReason]:
         reasons.setdefault((page_no, token_id), "footer_phrase")
     for key in question_region_ids(pages, repeated):
         reasons.setdefault(key, "question_region")
+    _exclude_noncontent(pages, repeated, cover_metadata, reasons)
+    return reasons
+
+
+def _exclude_noncontent(
+    pages: list[PageTokens],
+    repeated: set[_Key],
+    cover_metadata: dict[int, set[int]],
+    reasons: dict[_Key, ExcludeReason],
+) -> None:
     repeated_by_page: dict[int, set[int]] = defaultdict(set)
     for page_no, id_ in repeated:
         repeated_by_page[page_no].add(id_)
@@ -119,7 +129,6 @@ def _document_reasons(pages: list[PageTokens]) -> dict[_Key, ExcludeReason]:
         )
         for id_ in ids:
             reasons.setdefault((page.page.page_no, id_), "noncontent")
-    return reasons
 
 
 def excluded_count(candidates: PageCandidates, reason: ExcludeReason) -> int:
@@ -131,16 +140,20 @@ def _repeated_ids(pages: list[PageTokens]) -> set[_Key]:
     """여러 페이지의 비슷한 위치에 반복되는 줄의 (페이지 번호, 토큰 id)를 모은다.
     기준을 넘는 위치 묶음은 모두 뺀다. 두 장 모아찍기 PDF는 바닥글이 한 쪽에 두 번 나온다."""
     needed = max(MIN_REPEAT_PAGES, math.ceil(len(pages) * REPEAT_PAGE_RATIO))
-    lines_by_text: dict[str, list[_Line]] = defaultdict(list)
-    for page in pages:
-        for text, line in _lines(page):
-            lines_by_text[text].append(line)
     repeated: set[_Key] = set()
-    for lines in lines_by_text.values():
+    for lines in _lines_by_text(pages).values():
         for cluster in _clusters(lines):
             if len({page_no for page_no, _, _ in cluster}) >= needed:
                 repeated |= {(page_no, id_) for page_no, _, ids in cluster for id_ in ids}
     return repeated
+
+
+def _lines_by_text(pages: list[PageTokens]) -> dict[str, list[_Line]]:
+    by_text: dict[str, list[_Line]] = defaultdict(list)
+    for page in pages:
+        for text, line in _lines(page):
+            by_text[text].append(line)
+    return by_text
 
 
 def _line_tokens(page: PageTokens) -> list[list[Token]]:

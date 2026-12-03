@@ -137,18 +137,28 @@ def _span_reason(
     if any(token_id not in tokens for token_id in span):
         return "unknown_token"
     unit = [tokens[token_id] for token_id in span]
+    return _unit_reason(unit, allowed, seen, policy) or _unit_geometry_reason(page, unit, seen)
+
+
+def _unit_reason(
+    unit: Unit, allowed: set[int], seen: dict[int, BBox], policy: Policy
+) -> RejectionReason | None:
     if not contiguous(unit):
         return "invalid_span"
     if broken(unit):
         return "phrase_break"
     if any(token.id in seen for token in unit):
         return "duplicate_token"
+    return _candidate_reason(unit, allowed, policy)
+
+
+def _candidate_reason(unit: Unit, allowed: set[int], policy: Policy) -> RejectionReason | None:
     for token in unit:
         if reason := token_reason(token.text, policy.include_numbers):
             return reason
     if any(token.id not in allowed for token in unit):
         return "not_candidate"
-    return _unit_geometry_reason(page, unit, seen)
+    return None
 
 
 def _unit_geometry_reason(
