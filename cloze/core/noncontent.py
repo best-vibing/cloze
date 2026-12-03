@@ -111,8 +111,8 @@ def _is_cover(lines: list[Line], height: float, metadata: set[int], *, mixed: bo
                 else _wrapped_subtitle(lines)
             )
         )
-        if confirmed or len(lines) == 4:
-            return confirmed
+        if confirmed:
+            return True
     details = [line for line in lines if line is not heading]
     return (
         _size(heading) >= 0.042 * region_height
