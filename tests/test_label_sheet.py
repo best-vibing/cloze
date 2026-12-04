@@ -3,18 +3,172 @@ import json
 import shutil
 from collections import Counter
 from pathlib import Path
+from unittest.mock import AsyncMock, Mock
 
 import pytest
+from PIL import Image
 
+from cloze.cli import pipeline as pipeline_cli
 from cloze.cli.__main__ import main as cli_main
-from cloze.cli.label_sheet import COLUMNS, DENSITY, SEED, _page_rows, check_rows, main
+from cloze.cli.label_sheet import COLUMNS, DENSITY, SEED, _page_rows, check_rows, main, read_sheet
 from cloze.core.extract import EXTRACT_VERSION
 from cloze.core.gate import apply_gate
 from cloze.core.models import PageCandidates, PageInfo, PageTokens, Policy, Selection, Slot, Token
+from cloze.core.pipeline import PreparedPage
 from cloze.core.select.rule import DocStats
 
 FIXTURES = Path(__file__).parent / "fixtures"
 PDFS = ("sample.pdf", "twoup.pdf")
+
+
+def test_from_pipeline_refuses_to_overwrite_without_force(tmp_path: Path) -> None:
+    out = tmp_path / "labels.csv"
+    out.write_text("existing ratings", encoding="utf-8")
+    with pytest.raises(SystemExit, match="--force"):
+        main(
+            [
+                "from-pipeline",
+                "--document",
+                "sample.pdf",
+                str(tmp_path),
+                "--density",
+                "5",
+                "--out",
+                str(out),
+            ]
+        )
+    assert out.read_text(encoding="utf-8") == "existing ratings"
+
+
+def test_from_pipeline_keeps_gemini_phrase_and_page_sources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    page_info = PageInfo(page_no=1, width_pt=100, height_pt=100)
+    tokens = [
+        Token(
+            id=index,
+            text=text,
+            line_id=0,
+            font_size=12,
+            fontname="Regular",
+            bbox=(0.1 + index * 0.2, 0.1, 0.25 + index * 0.2, 0.2),
+        )
+        for index, text in enumerate(("Gradient", "Descent"))
+    ]
+    image = Image.new("RGB", (100, 100), "white")
+    pages = [
+        PreparedPage(PageTokens(page=page_info, tokens=tokens), image, True),
+        PreparedPage(
+            PageTokens(page=page_info.model_copy(update={"page_no": 2}), tokens=[]), image, False
+        ),
+    ]
+    client = Mock(
+        ask_llm=AsyncMock(return_value={"blanks": [{"token_ids": [0, 1], "type": "term"}]}),
+        aclose=AsyncMock(),
+    )
+    monkeypatch.setattr(pipeline_cli, "GeminiClient", Mock(return_value=client))
+    monkeypatch.setattr(pipeline_cli, "prepare", Mock(return_value=pages))
+    pipeline_cli.run_pipeline(
+        b"fixture",
+        Policy(density=50, preset="concept", seed=SEED),
+        tmp_path,
+        source_name="sample.pdf",
+        rule_only=False,
+        dump_stages=True,
+    )
+    out = tmp_path / "labels.csv"
+    main(
+        [
+            "from-pipeline",
+            "--document",
+            "sample.pdf",
+            str(tmp_path),
+            "--out",
+            str(out),
+        ]
+    )
+    rows, problems = read_sheet(out.read_text(encoding="utf-8-sig"), completed=False)
+    assert problems == []
+    (row,) = rows
+    assert (row["answer"], row["order"], row["selection_source"]) == (
+        "Gradient Descent",
+        "1",
+        "gemini",
+    )
+    assert (row["exposure_count"], row["page_target"], row["label"], row["labeler"]) == (
+        "0",
+        "1",
+        "",
+        "",
+    )
+    assert "gemini=1, rule=0, none=1" in capsys.readouterr().out
+    client.ask_llm.assert_awaited_once()
+    original = out.read_bytes()
+    args = ["from-pipeline", "--document", "sample.pdf", str(tmp_path), "--out", str(out)]
+    with pytest.raises(SystemExit, match="--density"):
+        main([*args, "--density", "2", "--force"])
+    stages = tmp_path / "page_001.stages.json"
+    stages.rename(stages.with_suffix(".backup"))
+    with pytest.raises(SystemExit, match="--dump-stages"):
+        main([*args, "--density", "50", "--force"])
+    assert out.read_bytes() == original
+
+
+def test_from_pipeline_rejects_swapped_source_names(tmp_path: Path) -> None:
+    sample, twoup = PDFS
+    sample_dir, twoup_dir = (str(tmp_path / name) for name in PDFS)
+    options = ["--rule-only", "--dump-stages", "--density", "5"]
+    for name, directory in zip(PDFS, (sample_dir, twoup_dir), strict=True):
+        cli_main(["pipeline", str(FIXTURES / name), "--out", directory, *options])
+
+    out = tmp_path / "labels.csv"
+    args = ["from-pipeline", "--out", str(out), "--force"]
+    main([*args, "--document", sample, sample_dir, "--document", twoup, twoup_dir])
+    original = out.read_bytes()
+    with pytest.raises(SystemExit, match="원본 PDF 이름.*일치하지 않는다"):
+        main([*args, "--document", twoup, sample_dir, "--document", sample, twoup_dir])
+    assert out.read_bytes() == original
+
+    first = tmp_path / sample / "page_001.webp"
+    first.write_bytes((tmp_path / twoup / "page_001.webp").read_bytes())
+    with pytest.raises(SystemExit, match="가림 이미지.*일치하지 않는다"):
+        main([*args, "--document", sample, sample_dir])
+    assert out.read_bytes() == original
+
+
+def test_from_pipeline_rejects_pages_left_by_another_run(tmp_path: Path) -> None:
+    pages = tmp_path / "pages"
+    pages.mkdir()
+    policy = Policy(density=5, preset="concept", seed=SEED)
+    for name in ("korean.pdf", "sample.pdf"):
+        pipeline_cli.run_pipeline(
+            (FIXTURES / name).read_bytes(),
+            policy,
+            pages,
+            source_name=name,
+            rule_only=True,
+            dump_stages=True,
+        )
+
+    out = tmp_path / "labels.csv"
+    out.write_text("existing ratings", encoding="utf-8")
+    args = ["from-pipeline", "--document", "sample.pdf", str(pages), "--out", str(out), "--force"]
+    with pytest.raises(SystemExit, match="실행의 페이지가 섞여 있다"):
+        main(args)
+    assert out.read_text(encoding="utf-8") == "existing ratings"
+
+    (pages / "page_004.json").unlink()
+    (pages / "page_005.json").unlink()
+    main(args)
+    rows, problems = read_sheet(out.read_text(encoding="utf-8-sig"), completed=False)
+    assert not problems
+    assert {row["page"] for row in rows} == {"1", "2", "3"}
+
+    original = out.read_bytes()
+    (pages / "page_003.json").unlink()
+    with pytest.raises(SystemExit, match="페이지 수 또는 쪽 번호"):
+        main(args)
+    assert out.read_bytes() == original
 
 
 @pytest.mark.parametrize(("other_span", "exposure"), [([], 1), ([7], 1), ([6, 7], 0)])

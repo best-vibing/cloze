@@ -60,7 +60,28 @@ async function request(method, path, options = {}) {
   return body;
 }
 
-// ---- 인증 (#35) ----
+// ---- 인증 (#35, 가입 #171) ----
+/**
+ * 웹 가입이 켜져 있는가. 서버 설정 CLOZE_SIGNUP_ENABLED가 꺼져 있으면 404라 false다.
+ * 연결이 끊겨도 false로 두어, 로그인 창은 가입 없이 예전처럼 "계정은 팀에 요청해 주세요."를 보인다.
+ */
+export async function signupAvailable() {
+  try {
+    await request("GET", "/auth/signup");
+    return true;
+  } catch {
+    return false;
+  }
+}
+/**
+ * 가입. 성공하면 {login_id}를 돌려준다. 세션은 주지 않으므로 이어서 login()을 부른다(계약 2절).
+ * 실패는 ApiError(login_id_taken·invalid_request·too_many_signup_attempts)다.
+ */
+export function signup(loginId, displayName, password) {
+  return request("POST", "/auth/signup", {
+    json: { login_id: loginId, display_name: displayName, password },
+  });
+}
 /** 로그인. 성공하면 LOGGED_IN을 알린다. 실패는 ApiError(invalid_credentials·too_many_login_attempts)다. */
 export async function login(loginId, password) {
   await request("POST", "/auth/login", { json: { login_id: loginId, password } });

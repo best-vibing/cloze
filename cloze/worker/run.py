@@ -20,7 +20,14 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from cloze.core.analyze import PRESETS
 from cloze.core.extract import EXTRACT_VERSION
 from cloze.core.models import PageTokens, Policy
-from cloze.core.pipeline import PageResult, PreparedPage, UnreadablePDFError, build, prepare
+from cloze.core.pipeline import (
+    FallbackReason,
+    PageResult,
+    PreparedPage,
+    UnreadablePDFError,
+    build,
+    prepare,
+)
 from cloze.core.pipeline import analyze_document as analyze
 from cloze.core.redact import encode_webp
 from cloze.core.select.gemini import PROMPT_VERSION
@@ -53,30 +60,10 @@ async def run_set(
     *,
     model: str | None = None,
 ) -> None:
-    async with sessions() as session:
-        blank_set = await session.get(BlankSetRow, set_id, with_for_update=True)
-        if blank_set is None or blank_set.status in FINAL:
-            return
-        blank_set.run_count += 1
-        document = await session.get_one(DocumentRow, blank_set.document_id)
-        if blank_set.run_count > MAX_RUNS:
-            await _give_up(session, set_id)
-            await session.commit()
-            return
-        if document.deleted_at is not None:  # 3절 6번: 처리 전에도 본다
-            await _finish(session, set_id, "failed", "document_deleted")
-            await session.commit()
-            return
-        blank_set.status = "running"
-        blank_set.extract_version = EXTRACT_VERSION
-        blank_set.model = model
-        blank_set.prompt_version = PROMPT_VERSION
-        if blank_set.preset_requested != "auto":
-            # 계약상 null은 "분석 전에 끝남"뿐이다. 직접 고른 방식은 그대로 적용한 방식이다.
-            blank_set.preset_applied = blank_set.preset_requested
-        runs = blank_set.run_count
-        # 무거운 처리 전에 커밋한다. 커밋 전에 죽으면 횟수가 오르지 않아 상한이 동작하지 않는다.
-        await session.commit()
+    started = await _start_run(set_id, sessions, model)
+    if started is None:
+        return
+    blank_set, document, runs = started
 
     calls: list[LLMCallRow] = []
     try:
@@ -92,6 +79,36 @@ async def run_set(
         if calls:  # 예외로 끝난 실행의 호출도 요청 한도에 들어간다
             # 시간 초과로 작업이 취소돼도 기록은 끝까지 저장한다.
             await asyncio.shield(_save_calls(sessions, calls))
+
+
+async def _start_run(
+    set_id: uuid.UUID, sessions: Sessions, model: str | None
+) -> tuple[BlankSetRow, DocumentRow, int] | None:
+    async with sessions() as session:
+        blank_set = await session.get(BlankSetRow, set_id, with_for_update=True)
+        if blank_set is None or blank_set.status in FINAL:
+            return None
+        blank_set.run_count += 1
+        document = await session.get_one(DocumentRow, blank_set.document_id)
+        if blank_set.run_count > MAX_RUNS:
+            await _give_up(session, set_id)
+            await session.commit()
+            return None
+        if document.deleted_at is not None:  # 3절 6번: 처리 전에도 본다
+            await _finish(session, set_id, "failed", "document_deleted")
+            await session.commit()
+            return None
+        blank_set.status = "running"
+        blank_set.extract_version = EXTRACT_VERSION
+        blank_set.model = model
+        blank_set.prompt_version = PROMPT_VERSION
+        if blank_set.preset_requested != "auto":
+            # 계약상 null은 "분석 전에 끝남"뿐이다. 직접 고른 방식은 그대로 적용한 방식이다.
+            blank_set.preset_applied = blank_set.preset_requested
+        runs = blank_set.run_count
+        # 무거운 처리 전에 커밋한다. 커밋 전에 죽으면 횟수가 오르지 않아 상한이 동작하지 않는다.
+        await session.commit()
+        return blank_set, document, runs
 
 
 async def _save_calls(sessions: Sessions, calls: list[LLMCallRow]) -> None:
@@ -113,41 +130,11 @@ async def _process(
     ask_llm: AskLLM,
     calls: list[LLMCallRow],
 ) -> None:
-    try:
-        pdf = await asyncio.to_thread(storage.read, document.source_key)
-    except FileNotFoundError:
-        # 다시 해도 같다. 정리 작업이 삭제된 문서의 원본을 먼저 지운 경우가 대부분이다.
-        async with sessions() as session:
-            deleted = await _document_deleted(session, document.id)
-            code = "document_deleted" if deleted else "processing_failed"
-            await _finish(session, set_id, "failed", code)
-            await session.commit()
+    pages = await _prepare_pages(set_id, document, sessions, storage)
+    if pages is None:
         return
-    saved = await _saved_tokens(sessions, storage, document)
-    try:
-        pages = await asyncio.to_thread(prepare, pdf, saved)
-    except UnreadablePDFError:
-        async with sessions() as session:
-            await _finish(session, set_id, "failed", "unreadable_pdf")
-            await session.commit()
-        return
-
-    def asker(kind: Literal["analyze", "select"], page_no: int | None) -> AskLLM:
-        def record(attempt: LLMAttempt) -> None:
-            calls.append(LLMCallRow(set_id=set_id, page_no=page_no, kind=kind, **vars(attempt)))
-
-        async def ask(prompt: str, schema: dict[str, Any], /, **kwargs: Any) -> dict[str, Any]:
-            return await ask_llm(prompt, schema, on_attempt=record, **kwargs)
-
-        return ask
-
-    analysis = blank_set.analysis
-    if blank_set.preset_requested == "auto" and analysis is None:
-        # 재실행 때 다시 부르면 LLM 결과가 달라져 쪽마다 방식이 섞일 수 있다(3절 7번).
-        analysis = await analyze(pages, asker("analyze", None))
-        analysis = await _save_analysis(sessions, set_id, analysis, calls)
-    elif blank_set.preset_requested != "auto":
-        analysis = None
+    asker = _recording_asker(set_id, ask_llm, calls)
+    analysis = await _ensure_analysis(sessions, set_id, blank_set, pages, asker, calls)
 
     async with sessions() as session:
         done = await session.scalars(
@@ -165,6 +152,62 @@ async def _process(
     async with sessions() as session:
         await _finish(session, set_id, "done")
         await session.commit()
+
+
+async def _prepare_pages(
+    set_id: uuid.UUID, document: DocumentRow, sessions: Sessions, storage: LocalStorage
+) -> list[PreparedPage] | None:
+    try:
+        pdf = await asyncio.to_thread(storage.read, document.source_key)
+    except FileNotFoundError:
+        # 다시 해도 같다. 정리 작업이 삭제된 문서의 원본을 먼저 지운 경우가 대부분이다.
+        async with sessions() as session:
+            deleted = await _document_deleted(session, document.id)
+            code = "document_deleted" if deleted else "processing_failed"
+            await _finish(session, set_id, "failed", code)
+            await session.commit()
+        return None
+    saved = await _saved_tokens(sessions, storage, document)
+    try:
+        return await asyncio.to_thread(prepare, pdf, saved)
+    except UnreadablePDFError:
+        async with sessions() as session:
+            await _finish(session, set_id, "failed", "unreadable_pdf")
+            await session.commit()
+        return None
+
+
+type Asker = Callable[[Literal["analyze", "select"], int | None], AskLLM]
+
+
+def _recording_asker(set_id: uuid.UUID, ask_llm: AskLLM, calls: list[LLMCallRow]) -> Asker:
+    def asker(kind: Literal["analyze", "select"], page_no: int | None) -> AskLLM:
+        def record(attempt: LLMAttempt) -> None:
+            calls.append(LLMCallRow(set_id=set_id, page_no=page_no, kind=kind, **vars(attempt)))
+
+        async def ask(prompt: str, schema: dict[str, Any], /, **kwargs: Any) -> dict[str, Any]:
+            return await ask_llm(prompt, schema, on_attempt=record, **kwargs)
+
+        return ask
+
+    return asker
+
+
+async def _ensure_analysis(
+    sessions: Sessions,
+    set_id: uuid.UUID,
+    blank_set: BlankSetRow,
+    pages: list[PreparedPage],
+    asker: Asker,
+    calls: list[LLMCallRow],
+) -> dict[str, str] | None:
+    if blank_set.preset_requested != "auto":
+        return None
+    if blank_set.analysis is not None:
+        return blank_set.analysis
+    # 재실행 때 다시 부르면 LLM 결과가 달라져 쪽마다 방식이 섞일 수 있다(3절 7번).
+    analysis = await analyze(pages, asker("analyze", None))
+    return await _save_analysis(sessions, set_id, analysis, calls)
 
 
 async def _commit_page(
@@ -188,10 +231,27 @@ async def _commit_page(
             await session.commit()
             return False
         await _save_page(session, storage, set_id, document_id, result, page)
+        if result.fallback_reason is not None:
+            await _save_fallback_reason(session, set_id, result.fallback_reason)
         session.add_all(calls)
         await session.commit()
     calls.clear()  # 커밋이 실패하면 finally의 _save_calls가 다시 저장한다
     return True
+
+
+async def _save_fallback_reason(
+    session: AsyncSession, set_id: uuid.UUID, reason: FallbackReason
+) -> None:
+    """세트에서 처음 정해진 이유만 남긴다. 같은 실행 안에서도, 재실행·겹친 실행에서도 바꾸지 않는다.
+
+    재실행은 끝난 쪽을 건너뛰므로 그 쪽의 이유를 다시 알 수 없다. 지우고 새로 정하면 앞 실행이
+    규칙 기반으로 만든 쪽이 세트에 남아 있는데도 null이 될 수 있다(#148).
+    """
+    await session.execute(
+        update(BlankSetRow)
+        .where(BlankSetRow.id == set_id, BlankSetRow.fallback_reason.is_(None))
+        .values(fallback_reason=reason)
+    )
 
 
 async def _save_analysis(

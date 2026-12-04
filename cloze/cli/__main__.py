@@ -35,7 +35,14 @@ def main(argv: Sequence[str] | None = None) -> None:
     if args.command == "pipeline":
         from cloze.cli.pipeline import run_pipeline
 
-        run_pipeline(pdf, policy, args.out, rule_only=args.rule_only, dump_stages=args.dump_stages)
+        run_pipeline(
+            pdf,
+            policy,
+            args.out,
+            source_name=args.pdf.name,
+            rule_only=args.rule_only,
+            dump_stages=args.dump_stages,
+        )
     elif args.command == "mask":
         _run_mask(pdf, policy, args.out, args.debug_boxes)
     else:

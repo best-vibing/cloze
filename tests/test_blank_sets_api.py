@@ -51,6 +51,7 @@ TOP_FIELDS = {
     "preset_requested",
     "preset_applied",
     "preset_reason",
+    "fallback_reason",
     "pages",
 }
 
@@ -85,6 +86,40 @@ class Made:
     document_id: uuid.UUID
     redacted: dict[int, str]  # 쪽 번호 → 가린 이미지 키
     original: dict[int, str]  # 쪽 번호 → 원본 쪽 이미지 키
+
+
+def _add_redacted_pages(
+    session: AsyncSession, made: Made, done_pages: list[int], blanks_per_page: int
+) -> None:
+    for page_no in done_pages:
+        image_key = redacted_key(made.document_id, made.set_id, page_no)
+        made.redacted[page_no] = image_key
+        session.add(
+            BlankSetPageRow(
+                set_id=made.set_id, page_no=page_no, image_key=image_key, selection_source="rule"
+            )
+        )
+        for order in range(1, blanks_per_page + 1):
+            answer = _answer(page_no, order)
+            session.add(
+                BlankRow(
+                    set_id=made.set_id,
+                    page_no=page_no,
+                    order=order,
+                    token_ids=[order],
+                    bbox=[0.1, 0.2, 0.3, 0.25],
+                    type="term",
+                    hint="세포 소기관" if order == 1 else None,
+                    style={
+                        "font_size_ratio": 0.025,
+                        "font_color": "#1a1a1a",
+                        "bg_color": "#ffffff",
+                    },
+                    answer=answer,
+                    variants=[answer + "-다른표기"],
+                    answer_group=7,
+                )
+            )
 
 
 @dataclass
@@ -168,36 +203,7 @@ class Seed:
                     )
                 )
             await session.flush()
-            for n in done_pages if finished else []:
-                made.redacted[n] = redacted_key(doc.id, blank_set.id, n)
-                session.add(
-                    BlankSetPageRow(
-                        set_id=blank_set.id,
-                        page_no=n,
-                        image_key=made.redacted[n],
-                        selection_source="rule",
-                    )
-                )
-                for order in range(1, blanks_per_page + 1):
-                    session.add(
-                        BlankRow(
-                            set_id=blank_set.id,
-                            page_no=n,
-                            order=order,
-                            token_ids=[order],
-                            bbox=[0.1, 0.2, 0.3, 0.25],
-                            type="term",
-                            hint="세포 소기관" if order == 1 else None,
-                            style={
-                                "font_size_ratio": 0.025,
-                                "font_color": "#1a1a1a",
-                                "bg_color": "#ffffff",
-                            },
-                            answer=_answer(n, order),
-                            variants=[_answer(n, order) + "-다른표기"],
-                            answer_group=7,
-                        )
-                    )
+            _add_redacted_pages(session, made, done_pages if finished else [], blanks_per_page)
             return made
 
         made = _run(work)
@@ -420,6 +426,38 @@ def test_failed_has_error(client: TestClient, seed: Seed) -> None:
         "code": "unreadable_pdf",
         "message": "인식이 잘 안 됐어요, 다시 올려 주세요.",
     }
+
+
+@pytest.mark.parametrize("status", ["queued", "running", "done", "partial", "failed"])
+def test_fallback_reason_in_every_status(client: TestClient, seed: Seed, status: str) -> None:
+    # #148: 모든 상태에 키가 있고, 없으면 null이다.
+    owner = seed.user()
+    made = seed.blank_set(owner, status, total=2)
+    body = _as(client, owner).get(f"/blank-sets/{made.set_id}").json()
+    assert "fallback_reason" in body and body["fallback_reason"] is None
+
+
+@pytest.mark.parametrize("reason", ["llm_quota", "llm_unavailable"])
+def test_fallback_reason_value_is_passed_through(
+    client: TestClient, seed: Seed, reason: str
+) -> None:
+    # 문구는 프론트가 정하므로 서버는 코드값만 그대로 내보낸다. 정답은 여전히 없다.
+    owner = seed.user()
+    for status in ("done", "partial"):
+        made = seed.blank_set(
+            owner,
+            status,
+            total=3,
+            failed_pages=(2,) if status == "partial" else (),
+            fallback_reason=reason,
+        )
+        res = _as(client, owner).get(f"/blank-sets/{made.set_id}")
+        assert res.status_code == 200
+        body = res.json()
+        assert set(body) == TOP_FIELDS
+        assert body["fallback_reason"] == reason
+        assert not _keys(body) & SECRET_FIELDS
+        assert "미토콘드리아" not in res.text
 
 
 def test_failed_without_message_uses_default(client: TestClient, seed: Seed) -> None:

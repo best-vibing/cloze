@@ -6,6 +6,7 @@ import secrets
 import traceback
 from collections import deque
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
@@ -653,26 +654,26 @@ def test_reentrant_close_during_nested_request_or_cleanup(nested: bool) -> None:
         transport = MagicMock()
         client = GeminiClient(Settings(gemini_max_concurrency=2), transport=transport)
 
-        async def closing() -> None:
-            """연결 정리 중 클라이언트 종료로 재진입한다."""
-            with pytest.raises(LLMPermanentError, match="active request"):
-                await client.aclose()
-
         async def send(prompt: str, schema: JSONObject, image: Image.Image | None) -> str:
             """내부 요청 뒤에도 바깥 요청의 종료 금지를 확인한다."""
             if prompt == "outer":
                 await client.ask_llm("inner", SCHEMA)
-                await closing()
+                await assert_reentrant_close_rejected(client)
             return '{"ok":true}'
 
         transport.generate = AsyncMock(side_effect=send)
-        transport.aclose = AsyncMock(side_effect=closing)
+        transport.aclose = AsyncMock(side_effect=partial(assert_reentrant_close_rejected, client))
         if nested:
             await client.ask_llm("outer", SCHEMA)
         await client.aclose()
         transport.aclose.assert_awaited_once()
 
     asyncio.run(asyncio.wait_for(scenario(), timeout=3))
+
+
+async def assert_reentrant_close_rejected(client: GeminiClient) -> None:
+    with pytest.raises(LLMPermanentError, match="active request"):
+        await client.aclose()
 
 
 @pytest.mark.parametrize("closing", [False, True])

@@ -68,9 +68,9 @@ Gemini 선택기는 선택적 키워드 `seed`와 `temperature`를 함께 넘긴
 | 오류 | 언제 | `pipeline`의 처리 | 작업 결과 |
 |---|---|---|---|
 | `LLMTransientError` | 5xx·408·타임아웃이 infra 재시도(3회) 뒤에도 계속되거나, 분당 한도 429가 대기 상한까지 계속됨([신뢰성 설계](reliability.md) 1·2절) | 잡지 않고 올려 보낸다 | 작업 재실행(끝난 페이지는 건너뜀) |
-| `LLMQuotaExhausted` (`LLMPermanentError`의 하위 타입) | 하루 한도 429, 또는 어느 한도인지 모르는 429가 대기 상한까지 계속됨 | `LLMPermanentError`와 같다. 하루 한도만 따로 다루는 처리(다음 세트, 사용자 안내)는 아직 없다([#120](https://github.com/best-vibing/cloze/issues/120) 후속) | 계속 진행. WARNING 로그 |
+| `LLMQuotaExhausted` (`LLMPermanentError`의 하위 타입) | 하루 한도 429, 또는 어느 한도인지 모르는 429가 대기 상한까지 계속됨. 또는 앞선 호출이 세운 한도 플래그가 아직 살아 있음(이때는 전송하지 않고 `on_attempt`도 부르지 않는다. [신뢰성 설계](reliability.md) 1절) | `LLMPermanentError`와 같다. 그만 부른 쪽부터 `PageResult.fallback_reason = "llm_quota"` | 계속 진행. 세트의 `fallback_reason`이 `llm_quota`(아래 2절). WARNING 로그 |
 | `LLMInvalidResponse` | 응답을 파싱할 수 없거나 스키마와 다름 | 검증 실패로 취급: 사유를 붙여 1회 재시도 → 규칙 기반 | 계속 진행 |
-| `LLMPermanentError` | 인증 실패, 설정 오류, 없는 모델 | 그 세트의 남은 페이지는 LLM을 부르지 않고 규칙 기반으로 만든다. 분석이면 기본 방식 | 계속 진행. ERROR 로그(경보 수단은 아직 없음, [신뢰성 설계](reliability.md) 1절) |
+| `LLMPermanentError` | 인증 실패, 설정 오류, 없는 모델 | 그 세트의 남은 페이지는 LLM을 부르지 않고 규칙 기반으로 만든다. 그만 부른 쪽부터 `PageResult.fallback_reason = "llm_unavailable"`. 분석이면 기본 방식(사용자용 `reason`은 고정 문장, 예외 종류는 로그에만) | 계속 진행. 세트의 `fallback_reason`이 `llm_unavailable`(아래 2절). ERROR 로그(경보 수단은 아직 없음, [신뢰성 설계](reliability.md) 1절) |
 
 #### 생성 시도 기록 (선택)
 
@@ -143,6 +143,8 @@ permanent로 전달한다. 종료는 자동 재시도하거나 생성 기록을 
 | `blanks[].style` | 입력칸 표시 정보(글자 크기 비율·글자색·배경색). [채점·입력칸 표시](grading-and-overlay.md) 3.1 |
 | `selection.source` | `gemini`, `rule`(규칙 기반), `none`(게이트 미달 등으로 빈칸이 없을 때 파이프라인이 부여) |
 
+[`PageResult`](../../cloze/core/pipeline.py)에는 위 파일에 쓰지 않는 `fallback_reason`(`null`·`"llm_quota"`·`"llm_unavailable"`)이 있다. 그 세트에서 Gemini를 영구 오류로 그만 부른 이유이고, 그만 부른 쪽부터 남은 모든 쪽에 같은 값이 들어간다(1.3 표). `selection.source`의 뜻은 그대로다. 워커가 처음 나온 값을 세트에 저장하고, `GET /blank-sets/{id}`가 내보낸다(2절).
+
 ## 2. API
 
 모든 ID는 무작위 UUID다. 작업 ID와 빈칸 세트 ID는 같다(ADR-006).
@@ -152,6 +154,8 @@ permanent로 전달한다. 종료는 자동 재시도하거나 생성 기록을 
 | API | 요청 | 성공 응답 |
 |---|---|---|
 | `POST /auth/login` | `{login_id, password}` | `204`. 서명된 세션 쿠키(HttpOnly, Secure, SameSite=Lax, 7일 [가설]) 발급. 틀리면 `invalid_credentials` |
+| `GET /auth/signup` | 없음 | 회원가입이 활성화됐으면 `204`, 비활성화 상태이면 `404` |
+| `POST /auth/signup` | `{login_id, display_name, password}` | `201 {login_id}`. 가입 후 로그인으로 세션을 발급받는다. 중복 아이디는 `login_id_taken` |
 | `POST /auth/logout` | — | `204`. 쿠키 삭제 |
 | `GET /images/{key}` | 쿼리 `exp`(만료 시각), `sig`(서명) | `200` 가린 이미지(`image/webp`). 서명이 맞고 만료 전이며, 요청자가 소유자이고 문서가 삭제 표시되지 않았을 때만. 아니면 `not_found`. `blank_set_pages`에 있는 키만 내보내므로 원본 PDF·원본 쪽 이미지는 서명이 맞아도 `not_found` |
 | `POST /documents` | multipart: `file`, `preset`(기본 `auto`). 헤더 `Idempotency-Key` | `202` `{document_id, blank_set_id}`. 같은 사용자가 같은 PDF를 올리면 기존 `document_id`를 돌려준다 |
@@ -174,6 +178,7 @@ permanent로 전달한다. 종료는 자동 재시도하거나 생성 기록을 
   "preset_requested": "auto",
   "preset_applied": "concept",
   "preset_reason": "강의 슬라이드로 보여 개념 용어 방식을 골랐어요",
+  "fallback_reason": null,
   "pages": [
     {"page_no": 1, "image_url": "/images/…?exp=…&sig=…(짧게 만료되는 서명 URL)", "width_pt": 720, "height_pt": 540,
      "blanks": [{"blank_id": "9a2e…", "order": 1, "bbox": [0.115, 0.305, 0.295, 0.355], "type": "term", "hint": "세포 소기관",
@@ -182,7 +187,7 @@ permanent로 전달한다. 종료는 자동 재시도하거나 생성 기록을 
 }
 ```
 
-`partial` 예시. 12쪽 중 2쪽(2쪽·7쪽)이 실패한 경우다. `pages`에는 성공한 쪽 10개가 들어가고, 실패한 쪽이 빠져 `page_no`가 이어지지 않는다(아래는 앞의 두 항목만 보였다).
+`partial` 예시. 12쪽 중 2쪽(2쪽·7쪽)이 실패한 경우다. `pages`에는 성공한 쪽 10개가 들어가고, 실패한 쪽이 빠져 `page_no`가 이어지지 않는다(아래는 앞의 두 항목만 보였다). 처리 중에 Gemini 하루 한도에 걸려 일부 쪽을 규칙 기반으로 만들었다(`fallback_reason`).
 
 ```json
 {
@@ -193,6 +198,7 @@ permanent로 전달한다. 종료는 자동 재시도하거나 생성 기록을 
   "preset_requested": "auto",
   "preset_applied": "concept",
   "preset_reason": "강의 슬라이드로 보여 개념 용어 방식을 골랐어요",
+  "fallback_reason": "llm_quota",
   "pages": [
     {"page_no": 1, "image_url": "/images/…", "width_pt": 720, "height_pt": 540, "blanks": [/* … */]},
     {"page_no": 3, "image_url": "/images/…", "width_pt": 720, "height_pt": 540, "blanks": [/* … */]}
@@ -211,14 +217,17 @@ permanent로 전달한다. 종료는 자동 재시도하거나 생성 기록을 
   "preset_requested": "auto",
   "preset_applied": null,
   "preset_reason": null,
+  "fallback_reason": null,
   "pages": [],
   "error": {"code": "unreadable_pdf", "message": "인식이 잘 안 됐어요, 다시 올려 주세요."}
 }
 ```
 
-**인증:** 웹 페이지와 `POST /auth/login` 외의 모든 API와 `/images`는 세션 쿠키가 필요하다(없으면 `unauthorized`). 서버는 요청마다 사용자가 존재하고 쿠키의 `session_version`이 맞는지 확인한다. 상태를 바꾸는 요청은 `Origin`이 자기 주소(설정 `CLOZE_PUBLIC_ORIGIN`)일 때만 받는다(CSRF 방어). 헤더가 없거나 다르면 `forbidden_origin`. 쿠키의 Secure 속성은 설정 `COOKIE_SECURE`(기본 켬)로 로컬 개발에서만 끌 수 있다.
+**인증:** 웹 페이지, 헬스 체크, `/auth/login`, 활성화된 `/auth/signup`은 세션 없이 접근할 수 있다. 인증이 필요한 요청은 서버가 사용자의 존재와 쿠키의 `session_version`을 확인한다. 상태를 바꾸는 요청은 `Origin`이 자기 주소(설정 `CLOZE_PUBLIC_ORIGIN`)일 때만 받는다(CSRF 방어). 헤더가 없거나 다르면 `forbidden_origin`. 쿠키의 Secure 속성은 설정 `COOKIE_SECURE`(기본 켬)로 로컬 개발에서만 끌 수 있다.
 
-**계정 관리:** API가 아니라 CLI로 한다. 가입 엔드포인트는 없다(ADR-007). `create-user`(아이디·비밀번호·표시 이름), `set-password`(비밀번호 재설정, `session_version`을 올려 기존 세션을 끊음), `delete-user`(그 사용자의 문서에 삭제 표시 → 정리 작업이 실제 삭제, 세션도 바로 끊김).
+**계정 관리:** 기본값은 CLI 발급이다([ADR-014](../decisions/ADR-014-optional-web-signup.md)). `CLOZE_SIGNUP_ENABLED=true`로 회원가입을 켜면 IP별 가입 시도를 제한한다. 횟수는 `CLOZE_SIGNUP_LIMIT`, 시간은 초 단위의 `CLOZE_SIGNUP_WINDOW_S`로 설정하며 기본값은 [설정 코드](../../cloze/config.py)를 따른다. 운영 Compose에서는 신뢰한 게이트웨이가 전달한 클라이언트 IP를 사용한다. 전달 헤더가 없으면 직접 연결 주소를 사용하므로 같은 프록시를 거치는 요청이 한도를 공유한다. 가입 아이디는 대소문자를 구분하고 영문·숫자·밑줄·하이픈 3~64자다. 표시 이름은 앞뒤 공백을 제외하고 1~64자, 비밀번호는 8~256자이며 공백을 보존한다. CLI의 `create-user`는 아이디·비밀번호·표시 이름으로 계정을 만들고, `set-password`는 비밀번호를 재설정하면서 기존 세션을 끊는다. `delete-user`는 구현 예정이다. 계정을 삭제하면 기존 세션을 즉시 끊고, 사용자 문서에는 삭제 표시를 남겨 정리 작업이 실제로 삭제하도록 한다.
+
+`fallback_reason`(`null`·`"llm_quota"`·`"llm_unavailable"`)은 모든 상태에 들어간다([#148](https://github.com/best-vibing/cloze/issues/148)). Gemini를 하루 한도나 영구 오류로 그만 부르고 규칙 기반으로 만든 쪽이 그 세트에 있으면 그 이유이고, 없으면 `null`이다. 서버는 코드값만 내보내고 화면 문구는 프론트가 코드별로 정한다. 워커가 쪽 결과(1.4 아래)에서 처음 나온 값을 저장하고, 재실행해도 지우거나 바꾸지 않는다. 재실행은 끝난 쪽을 건너뛰어 그 쪽의 이유를 다시 알 수 없기 때문이다([`cloze/worker/run.py`](../../cloze/worker/run.py)의 `_save_fallback_reason`).
 
 `image_url`은 API의 `/images/{key}?exp=…&sig=…` 경로(같은 주소의 상대 경로)이고, 짧게 만료된다(만료 시간은 [신뢰성 설계](reliability.md) 2절). 서명은 `{exp}:{key}`의 HMAC-SHA256이고 키는 설정 `CLOZE_IMAGE_SIGNING_KEY`다([`cloze/infra/signed_url.py`](../../cloze/infra/signed_url.py)). 이미지 응답의 브라우저 캐시는 주소가 만료될 때까지만(`Cache-Control: private, max-age=남은 초`). 이미지를 불러오다 만료로 실패하면 프론트는 `GET /blank-sets/{id}`를 한 번 다시 불러 새 URL을 받는다.
 
@@ -259,6 +268,7 @@ permanent로 전달한다. 종료는 자동 재시도하거나 생성 기록을 
 | `forbidden_origin` | 403 | 상태를 바꾸는 요청의 `Origin`이 없거나 서비스 주소가 아님(CSRF 방어) |
 | `not_found` | 404 | 없는 리소스, **또는 남의 리소스**(존재 여부를 숨긴다, ADR-006) |
 | `not_ready` | 409 | 아직 처리 중인 세트에 답안 제출 |
+| `login_id_taken` | 409 | 이미 등록된 아이디 |
 | `file_too_large` | 413 | 파일 크기 상한 초과 |
 | `not_pdf` | 415 | MIME 시그니처가 PDF가 아님 |
 | `invalid_request` | 422 | 요청 값이 계약과 다름(없는 프리셋 값, 헤더 누락 등) |
@@ -267,6 +277,7 @@ permanent로 전달한다. 종료는 자동 재시도하거나 생성 기록을 
 | `daily_limit_exceeded` | 429 | 사용자 하루 처리 쪽수 초과 |
 | `too_many_running` | 429 | 사용자의 진행 중 세트 수 초과 |
 | `too_many_login_attempts` | 429 | 로그인 실패가 짧은 시간에 반복됨 |
+| `too_many_signup_attempts` | 429 | 같은 IP의 가입 시도가 짧은 시간에 반복됨 |
 | `service_limit_exceeded` | 503 | 서비스 전체의 하루 Gemini 호출 상한 초과. 작업을 등록하지 않고 거절한다 |
 | `queue_unavailable` | 503 | 작업 큐(Redis)에 등록하지 못함. 만든 세트를 지웠으므로 같은 `Idempotency-Key`로 다시 보내면 새로 만든다 |
 
@@ -289,10 +300,10 @@ users 1─N documents 1─N blank_sets 1─N blanks
 
 | 테이블 | 주요 필드 | 메모 |
 |---|---|---|
-| `users` | id, login_id(고유), password_hash, display_name, session_version, created_at | 계정은 팀이 CLI로 만든다. 비밀번호는 솔트를 붙인 느린 해시(scrypt 또는 Argon2)로만 저장한다. Google 로그인이 붙으면 외부 식별자 필드를 더한다 |
+| `users` | id, login_id(고유), password_hash, display_name, session_version, created_at | CLI 발급과 활성화된 웹 회원가입이 같은 테이블을 쓴다. 비밀번호는 솔트를 붙인 scrypt 해시로만 저장한다 |
 | `documents` | id, owner_id, sha256, filename, page_count, size_bytes, source_key, created_at, expires_at, deleted_at | `(owner_id, sha256)` 고유는 **삭제 표시가 없는 행에만** 적용한다(부분 고유 인덱스 `WHERE deleted_at IS NULL`). 삭제한 뒤 같은 PDF를 올리면 새 문서가 된다. 같은 PDF가 거의 동시에 두 번 오면 늦은 쪽이 자기 파일을 지우고 먼저 들어간 문서를 쓴다. 원본은 파일 저장소의 `documents/{id}/source.pdf`(`source_key`)에 두고, 사용자가 붙인 `filename`은 경로에 쓰지 않는다. `size_bytes`는 사용자별 저장 용량 한도용(#28). 처리 상태 필드 없음(업로드 검사는 요청 안에서 끝난다) |
 | `pages` | (document_id, page_no, extract_version), width_pt·height_pt, source, image_key(원본 이미지), tokens_key(토큰 JSON) | 같은 추출 버전이면 세트끼리 재사용. 세트 조회는 세트의 `extract_version` 행에서 쪽 크기를 읽는다. 원본 이미지는 `/images`로 내보내지 않는다 |
-| `blank_sets` | id(= 작업 ID), document_id, requested_by, idempotency_key, request_hash, preset_requested, preset_applied, analysis, seed, model, prompt_version, extract_version, status, progress_done, progress_total, run_count, error_code, error_message, created_at, updated_at, finished_at | 상태의 유일한 기준. `(requested_by, idempotency_key)` 고유. `prompt_version`·`extract_version`은 기록용. `progress_done`·`progress_total`이 API의 `progress {done, total}`이다. `status`는 위 표의 다섯 값만 받는다(CHECK 제약). `run_count`는 실행 횟수, `updated_at`은 진행할 때마다 실제 시각(`clock_timestamp()`)으로 갱신 |
+| `blank_sets` | id(= 작업 ID), document_id, requested_by, idempotency_key, request_hash, preset_requested, preset_applied, analysis, seed, model, prompt_version, extract_version, status, progress_done, progress_total, run_count, error_code, error_message, fallback_reason, created_at, updated_at, finished_at | 상태의 유일한 기준. `(requested_by, idempotency_key)` 고유. `prompt_version`·`extract_version`은 기록용. `progress_done`·`progress_total`이 API의 `progress {done, total}`이다. `status`는 위 표의 다섯 값만, `fallback_reason`은 `null`·`llm_quota`·`llm_unavailable`만 받는다(CHECK 제약, 2절). `run_count`는 실행 횟수, `updated_at`은 진행할 때마다 실제 시각(`clock_timestamp()`)으로 갱신 |
 | `blank_set_pages` | (set_id, page_no), image_key(가린 이미지, 고유), selection_source, quality | 가린 이미지는 세트마다 다르다. 이 행이 있으면 그 페이지는 처리가 끝난 것(재실행 시 건너뜀). 실패한 쪽은 행이 없다: 세트 조회의 `pages`는 이 행만 본다. 키 형식은 [`storage.redacted_key`](../../cloze/infra/storage.py) |
 | `blanks` | id(= `blank_id`), set_id, page_no, 순서, token_ids, bbox, type, hint, style, **answer(서버 전용)**, variants, answer_group | `token_ids`는 다시 만들기에서 "이미 쓴 단어"를 알려 주는 데 쓴다 |
 | `attempts` | id, set_id, user_id, submitted_at, answers, results, score, after_reveal, revealed_at | `after_reveal`: 같은 세트에서 정답을 본 뒤의 시도인지. 처음 풀이와 복습을 나눠 꺼내기 위한 필드 |

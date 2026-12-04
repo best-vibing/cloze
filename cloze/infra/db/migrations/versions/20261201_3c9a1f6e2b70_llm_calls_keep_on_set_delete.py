@@ -1,7 +1,7 @@
 """llm_calls keep rows when a set is deleted
 
 Revision ID: 3c9a1f6e2b70
-Revises: 4c8f2a6d1e57
+Revises: 3f8a6c1d2b7e
 Create Date: 2026-12-01 10:00:00.000000
 """
 
@@ -11,7 +11,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = "3c9a1f6e2b70"
-down_revision: str | Sequence[str] | None = "4c8f2a6d1e57"
+down_revision: str | Sequence[str] | None = "3f8a6c1d2b7e"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

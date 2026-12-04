@@ -45,6 +45,20 @@ async def requeue(
     """다시 등록한 세트 ID를 돌려준다."""
     if not set_ids and older_than is None:
         raise ValueError("세트 ID나 --older-than 중 하나는 있어야 한다")
+    claimed = await _claim_sets(sessions, set_ids, older_than)
+    # 선점한 세트는 updated_at이 바뀌어 한동안 --older-than에 다시 잡히지 않는다.
+    # 등록하다 실패하면 남은 세트를 알려 세트 ID로 다시 돌리게 한다.
+    for i, set_id in enumerate(claimed):
+        try:
+            await enqueue(set_id)
+        except Exception as error:
+            raise RequeueFailed(claimed[:i], claimed[i:]) from error
+    return claimed
+
+
+async def _claim_sets(
+    sessions: Sessions, set_ids: Sequence[uuid.UUID], older_than: timedelta | None
+) -> list[uuid.UUID]:
     where: list[ColumnElement[bool]] = [BlankSetRow.status.in_(("queued", "running"))]
     if set_ids:
         where.append(BlankSetRow.id.in_(set_ids))
@@ -62,13 +76,6 @@ async def requeue(
             )
         )
         await session.commit()
-    # 선점한 세트는 updated_at이 바뀌어 한동안 --older-than에 다시 잡히지 않는다.
-    # 등록하다 실패하면 남은 세트를 알려 세트 ID로 다시 돌리게 한다.
-    for i, set_id in enumerate(claimed):
-        try:
-            await enqueue(set_id)
-        except Exception as error:
-            raise RequeueFailed(claimed[:i], claimed[i:]) from error
     return claimed
 
 

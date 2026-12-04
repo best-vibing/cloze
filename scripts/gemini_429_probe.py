@@ -62,11 +62,25 @@ def _report(error: errors.APIError, key: str, sent: int, elapsed: float) -> None
     print(json.dumps(_redact(error.details, key), ensure_ascii=False, indent=2))
 
 
-async def _probe(max_requests: int, concurrency: int) -> None:
-    settings = Settings()
+def _report_response_error(
+    error: errors.APIError, key: str, sent: int, started: float, found: asyncio.Event
+) -> None:
+    if error.code != 429:
+        print(f"{sent}: {error.code} {_redact_text(str(error.status), key)}")
+    elif not found.is_set():
+        found.set()
+        _report(error, key, sent, monotonic() - started)
+
+
+def _api_key(settings: Settings) -> str:
     if settings.gemini_api_key is None:
         raise SystemExit("CLOZE_GEMINI_API_KEY가 .env에 없다")
-    key = settings.gemini_api_key.get_secret_value().strip()
+    return settings.gemini_api_key.get_secret_value().strip()
+
+
+async def _probe(max_requests: int, concurrency: int) -> None:
+    settings = Settings()
+    key = _api_key(settings)
     client = genai.Client(
         api_key=key,
         # SDK 내부 재시도를 꺼야 첫 429를 그대로 받는다.
@@ -91,11 +105,7 @@ async def _probe(max_requests: int, concurrency: int) -> None:
                 )
                 print(f"{sent}: 성공")
             except errors.APIError as error:
-                if error.code == 429 and not found.is_set():
-                    found.set()
-                    _report(error, key, sent, monotonic() - started)
-                elif error.code != 429:
-                    print(f"{sent}: {error.code} {_redact_text(str(error.status), key)}")
+                _report_response_error(error, key, sent, started, found)
 
     try:
         await asyncio.gather(*(one() for _ in range(max_requests)))

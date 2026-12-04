@@ -1,4 +1,4 @@
-"""로그인·로그아웃과 세션 쿠키(데이터 계약 2절, 아키텍처 3.1).
+"""회원가입, 로그인·로그아웃과 세션 쿠키(데이터 계약 2절).
 
 쿠키 값은 `base64(JSON{uid, ver, exp}).HMAC-SHA256`이다. 서명만 믿지 않고 요청마다
 사용자가 있는지, 쿠키의 ver가 users.session_version과 같은지 DB에서 확인한다.
@@ -16,20 +16,22 @@ from collections import defaultdict, deque
 from functools import cache
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, Request, Response
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, Depends, FastAPI, Request, Response
+from pydantic import BaseModel, Field, StringConstraints
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from cloze.api.deps import db_session
 from cloze.api.errors import ApiError
 from cloze.config import Settings
-from cloze.infra.db.users import UserRow, get_user, get_user_by_login_id
+from cloze.infra.db.users import UserRow, create_user, get_user, get_user_by_login_id
 from cloze.infra.passwords import hash_password, verify_password
 
 COOKIE = "cloze_session"
 MAX_AGE_S = 7 * 24 * 3600  # 7일 [가설] (계약 2절)
 
 router = APIRouter()
+signup_router = APIRouter()
 
 
 def sign(payload: dict[str, Any], secret: bytes) -> str:
@@ -80,6 +82,14 @@ class LoginLimiter:
         self._fails.pop(key, None)
 
 
+def install(app: FastAPI, settings: Settings) -> None:
+    app.state.login_limiter = LoginLimiter(settings.login_fail_limit, settings.login_fail_window_s)
+    app.include_router(router)
+    if settings.signup_enabled:
+        app.state.signup_limiter = LoginLimiter(settings.signup_limit, settings.signup_window_s)
+        app.include_router(signup_router)
+
+
 @cache
 def _dummy_hash() -> str:
     # 없는 아이디에도 해시를 한 번 계산해, 응답 시간으로 아이디가 있는지 새지 않게 한다.
@@ -125,6 +135,45 @@ class LoginBody(BaseModel):
     # 넘으면 422 invalid_request.
     login_id: str = Field(max_length=64)
     password: str = Field(max_length=256)
+
+
+class SignupBody(BaseModel):
+    login_id: Annotated[
+        str, StringConstraints(strip_whitespace=True, pattern=r"^[a-zA-Z0-9_-]{3,64}$")
+    ]
+    display_name: Annotated[
+        str,
+        StringConstraints(
+            strip_whitespace=True, min_length=1, max_length=64, pattern=r"^[^\x00]+$"
+        ),
+    ]
+    password: str = Field(min_length=8, max_length=256)
+
+
+@signup_router.get("/auth/signup", status_code=204)
+async def signup_available() -> None:
+    pass
+
+
+@signup_router.post("/auth/signup", status_code=201)
+async def signup(body: SignupBody, request: Request, db: Db) -> dict[str, str]:
+    limiter: LoginLimiter = request.app.state.signup_limiter
+    key = request.client.host if request.client else "unknown"
+    now = time.monotonic()
+    if limiter.blocked(key, now):
+        raise ApiError(
+            "too_many_signup_attempts", "가입 시도가 많아요. 잠시 뒤에 다시 시도해 주세요."
+        )
+    limiter.fail(key, now)
+    try:
+        await create_user(db, body.login_id, body.password, body.display_name)
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        if getattr(getattr(exc.orig, "diag", None), "constraint_name", None) != "uq_users_login_id":
+            raise
+        raise ApiError("login_id_taken", "이미 사용 중인 아이디예요.") from None
+    return {"login_id": body.login_id}
 
 
 @router.post("/auth/login", status_code=204)

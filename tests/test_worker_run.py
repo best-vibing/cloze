@@ -11,16 +11,19 @@ from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock, MagicMock
 
 import pypdfium2 as pdfium
 import pytest
+from redis.asyncio import Redis
+from redis.exceptions import RedisError
 from sqlalchemy import func, select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from cloze.config import load_settings
+from cloze.config import Settings, load_settings
 from cloze.core import pipeline
-from cloze.core.errors import LLMInvalidResponse, LLMTransientError
+from cloze.core.errors import LLMInvalidResponse, LLMPermanentError, LLMTransientError
 from cloze.core.extract import extract_tokens
 from cloze.infra.db import make_engine, make_sessionmaker
 from cloze.infra.db.blank_sets import BlankSetRow
@@ -28,7 +31,8 @@ from cloze.infra.db.documents import DocumentRow
 from cloze.infra.db.llm_calls import LLMCallRow
 from cloze.infra.db.pages import BlankSetPageRow, PageRow
 from cloze.infra.db.users import UserRow
-from cloze.infra.gemini import LLMAttempt
+from cloze.infra.gemini import GeminiClient, LLMAttempt, MemoryQuotaFlagStore
+from cloze.infra.quota_flags import RedisQuotaFlagStore
 from cloze.infra.storage import LocalStorage, source_key
 from cloze.worker.run import run_set
 
@@ -428,3 +432,205 @@ def test_bad_set_id_is_dropped_without_retry() -> None:
 
     # 던지면 재시도 미들웨어가 같은 실패를 5번 더 돌린다. DB에 닿기 전에 끝난다.
     asyncio.run(worker.process_set("not-a-uuid"))
+
+
+# --- Gemini를 그만 부른 이유(#148) ---
+
+FAR_FUTURE = datetime(2999, 1, 1, tzinfo=UTC)
+
+
+async def _flagged_client() -> tuple[GeminiClient, MagicMock]:
+    """하루 한도 플래그가 서 있는 실제 GeminiClient. 전송은 가짜라 불리면 횟수가 남는다."""
+    flags = MemoryQuotaFlagStore()
+    settings = Settings()
+    await flags.set_until(settings.gemini_model, FAR_FUTURE)
+    transport = MagicMock()
+    transport.generate = AsyncMock(side_effect=AssertionError("Gemini를 부르면 안 된다"))
+    return GeminiClient(settings, transport=transport, quota_flags=flags), transport
+
+
+def test_quota_flag_finishes_set_without_gemini_and_saves_llm_quota(tmp_path: Path) -> None:
+    async def test(sessions: Sessions) -> None:
+        storage = LocalStorage(tmp_path)
+        set_id = await _new_set(sessions, storage)
+        client, transport = await _flagged_client()
+        await run_set(set_id, sessions, storage, client.ask_llm)
+        blank_set, pages, calls = await _state(sessions, set_id)
+        assert (blank_set.status, pages) == ("done", 3)
+        assert blank_set.fallback_reason == "llm_quota"
+        assert transport.generate.await_count == 0
+        assert calls == []  # 전송하지 않은 호출은 llm_calls에 없다
+
+    _run(test)
+
+
+def test_permanent_error_saves_llm_unavailable(tmp_path: Path) -> None:
+    async def test(sessions: Sessions) -> None:
+        storage = LocalStorage(tmp_path)
+        set_id = await _new_set(sessions, storage)
+        llm = FakeLLM(transient_at=1, error=LLMPermanentError)
+        await run_set(set_id, sessions, storage, llm)
+        blank_set, pages, _ = await _state(sessions, set_id)
+        assert (blank_set.status, pages) == ("done", 3)
+        assert blank_set.fallback_reason == "llm_unavailable"
+        assert llm.calls == 1  # 영구 오류 뒤로는 부르지 않는다
+
+    _run(test)
+
+
+def test_working_gemini_leaves_fallback_reason_null(tmp_path: Path) -> None:
+    async def test(sessions: Sessions) -> None:
+        storage = LocalStorage(tmp_path)
+        set_id = await _new_set(sessions, storage)
+        # 형식 오류는 그 쪽만 규칙 기반으로 넘기고 Gemini를 그만 부르지는 않는다.
+        await run_set(set_id, sessions, storage, FakeLLM())
+        blank_set, _, calls = await _state(sessions, set_id)
+        assert blank_set.status == "done" and len(calls) == 6
+        assert blank_set.fallback_reason is None
+
+    _run(test)
+
+
+class PageTwoFailsOnce(LocalStorage):
+    """2쪽의 가린 이미지를 처음 저장할 때 한 번 실패한다. 1쪽만 저장하고 끊긴 실행을 흉내 낸다."""
+
+    failed = False
+
+    def put(self, key: str, data: bytes) -> None:
+        if "/blank_sets/" in key and key.endswith("/2.webp") and not self.failed:
+            self.failed = True
+            raise OSError("disk")
+        super().put(key, data)
+
+
+def test_rerun_keeps_first_fallback_reason(tmp_path: Path) -> None:
+    """앞 실행이 정한 이유를 재실행이 지우거나 바꾸지 않는다(#148 결정: 처음 값 유지)."""
+
+    async def test(sessions: Sessions) -> None:
+        storage = PageTwoFailsOnce(tmp_path)
+        # 1회차: 1쪽 선택에서 영구 오류 → 1쪽을 규칙 기반으로 저장하고 2쪽 저장에서 끊긴다.
+        set_id = await _new_set(sessions, storage)
+        llm = FakeLLM(transient_at=1, error=LLMPermanentError)
+        with pytest.raises(OSError, match="disk"):
+            await run_set(set_id, sessions, storage, llm)
+        blank_set, pages, _ = await _state(sessions, set_id)
+        assert (blank_set.status, pages, blank_set.fallback_reason) == (
+            "running",
+            1,
+            "llm_unavailable",
+        )
+        # 2회차: 하루 한도 플래그가 서 있어 남은 쪽은 llm_quota로 만들어진다.
+        client, _ = await _flagged_client()
+        await run_set(set_id, sessions, storage, client.ask_llm)
+        blank_set, pages, _ = await _state(sessions, set_id)
+        assert (blank_set.status, pages, blank_set.run_count) == ("done", 3, 2)
+        assert blank_set.fallback_reason == "llm_unavailable"
+
+    _run(test)
+
+
+# --- 워커의 Redis 한도 플래그(#148) ---
+
+
+class FlaggedStore:
+    """하루 한도 플래그가 서 있는 저장소. 워커가 닫았는지 기록한다."""
+
+    def __init__(self) -> None:
+        self.closed = False
+
+    async def get_until(self, key: str) -> datetime | None:
+        return FAR_FUTURE
+
+    async def set_until(self, key: str, until: datetime) -> None:
+        raise AssertionError("플래그가 서 있으면 Gemini를 부르지 않으니 다시 세울 일이 없다")
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+def _worker_settings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, **values: Any) -> Settings:
+    import cloze.worker as worker
+
+    # 키를 지워 둔다. 플래그를 보지 못하면 전송 대신 영구 오류(llm_unavailable)로 끝나 구별된다.
+    update = {"gemini_api_key": None, "storage_dir": tmp_path, **values}
+    settings = worker._settings.model_copy(update=update)
+    monkeypatch.setattr(worker, "_settings", settings)
+    return settings
+
+
+def test_worker_passes_redis_flag_store_to_gemini(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import cloze.worker as worker
+
+    settings = _worker_settings(monkeypatch, tmp_path)
+    store = FlaggedStore()
+    urls: list[str] = []
+
+    def from_url(url: str, **kwargs: Any) -> FlaggedStore:
+        urls.append(url)
+        return store
+
+    monkeypatch.setattr(RedisQuotaFlagStore, "from_url", from_url)
+
+    async def test(sessions: Sessions) -> None:
+        set_id = await _new_set(sessions, LocalStorage(tmp_path))
+        await worker.process_set(str(set_id))
+        blank_set, pages, calls = await _state(sessions, set_id)
+        assert (blank_set.status, pages, blank_set.fallback_reason) == ("done", 3, "llm_quota")
+        assert calls == []
+        assert urls == [settings.redis_url]
+        assert store.closed
+
+    _run(test)
+
+
+def test_worker_disposes_engine_when_flag_store_cannot_be_made(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """잘못된 CLOZE_REDIS_URL로 저장소를 못 만들어도 엔진은 닫는다."""
+    import cloze.infra.db as db
+    import cloze.worker as worker
+
+    _worker_settings(monkeypatch, tmp_path, redis_url="not-a-redis-url")
+    engine = MagicMock()
+    engine.dispose = AsyncMock()
+    monkeypatch.setattr(db, "make_engine", lambda settings: engine)
+
+    with pytest.raises(ValueError):
+        asyncio.run(worker.process_set(str(uuid.uuid4())))
+    engine.dispose.assert_awaited_once()
+
+
+def test_flag_in_redis_stops_gemini_for_next_set(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """앞 세트(다른 클라이언트)가 Redis에 세운 하루 한도 플래그를 다음 세트의 워커가 본다."""
+    import cloze.worker as worker
+
+    model = f"test-{uuid.uuid4().hex}"
+    settings = _worker_settings(monkeypatch, tmp_path, gemini_model=model)
+
+    async def test(sessions: Sessions) -> None:
+        redis = Redis.from_url(settings.redis_url, socket_connect_timeout=2)
+        try:
+            await redis.ping()
+        except (RedisError, OSError):
+            await redis.aclose()
+            if os.environ.get("CI"):
+                raise
+            pytest.skip("로컬 Redis가 없다: docker compose up -d redis")
+        writer = RedisQuotaFlagStore(redis)
+        try:
+            await writer.set_until(model, FAR_FUTURE)
+            set_id = await _new_set(sessions, LocalStorage(tmp_path))
+            await worker.process_set(str(set_id))
+            blank_set, pages, calls = await _state(sessions, set_id)
+            assert (blank_set.status, pages) == ("done", 3)
+            assert blank_set.fallback_reason == "llm_quota"
+            assert calls == []  # Gemini 호출 0회
+        finally:
+            await redis.delete(RedisQuotaFlagStore.key(model))
+            await writer.aclose()
+
+    _run(test)

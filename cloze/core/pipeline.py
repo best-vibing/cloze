@@ -1,5 +1,6 @@
 """Prepare and build the page results consumed by the worker."""
 
+import asyncio
 import logging
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -66,10 +67,21 @@ def _has_readable_text(page: PageTokens, candidates: PageCandidates) -> bool:
 
 
 type SelectionSource = Literal["gemini", "rule", "none"]
+# Gemini를 그만 부른 이유. 하루 한도(LLMQuotaExhausted)는 llm_quota,
+# 그 밖의 LLMPermanentError는 llm_unavailable. 세트의 fallback_reason(#148)이 될 값이다.
+type FallbackReason = Literal["llm_quota", "llm_unavailable"]
 
 
 @dataclass(frozen=True)
 class PageResult:
+    """한 쪽의 결과.
+
+    fallback_reason은 이 쪽을 만들 때 그 세트에서 Gemini를 이미 그만 불렀다면 그 이유다.
+    그만 부르기로 한 쪽부터 남은 모든 쪽(글자가 없는 쪽 포함)에 같은 값이 들어가고,
+    그 앞의 쪽과 Gemini 없이 돌린 실행(ask_llm_for=None)은 None이다.
+    source(selection_source)의 뜻은 바꾸지 않는다.
+    """
+
     page_no: int
     tokens: PageTokens
     blanks: list[Blank]
@@ -79,6 +91,7 @@ class PageResult:
     survival_ratio: float
     candidates: PageCandidates
     gate: GateResult | None
+    fallback_reason: FallbackReason | None = None
 
 
 async def analyze_document(
@@ -106,7 +119,8 @@ async def _try_gemini(
     policy: Policy,
     ask: AskSelectorLLM,
     avoid: set[int],
-) -> tuple[GateResult | None, int, bool]:
+) -> tuple[GateResult | None, int, FallbackReason | None]:
+    """Gemini로 한 쪽을 고른다. 세 번째 값은 영구 오류로 Gemini를 그만 부를 때의 이유다."""
     feedback: RetryFeedback | None = None
     previous: Mapping[str, object] | None = None
     attempts = 0
@@ -121,23 +135,43 @@ async def _try_gemini(
 
     for _ in range(2):
         previous = None
-        try:
-            selection = await select_gemini(
-                page, candidates, policy, record_response, avoid=avoid, retry=feedback
-            )
-        except LLMPermanentError as error:
-            _log_permanent_failure(error, page.page.page_no)
-            return None, attempts, True
-        except LLMInvalidResponse as error:
-            reason = str(error)
-        else:
-            result = apply_gate(page, candidates, selection, policy)
-            if result.passed:
-                return result, attempts, False
-            reasons = sorted({item.reason for item in result.rejected})
-            reason = f"survival_ratio={result.quality['survival_ratio']:.3f}; {', '.join(reasons)}"
+        result, reason, stopped = await _gemini_pass(
+            page, candidates, policy, record_response, avoid, feedback
+        )
+        if result is not None or stopped is not None:
+            return result, attempts, stopped
         feedback = RetryFeedback(previous_response=dict(previous or {}), reason=reason)
-    return None, attempts, False
+    return None, attempts, None
+
+
+async def _gemini_pass(
+    page: PageTokens,
+    candidates: PageCandidates,
+    policy: Policy,
+    ask: AskSelectorLLM,
+    avoid: set[int],
+    feedback: RetryFeedback | None,
+) -> tuple[GateResult | None, str, FallbackReason | None]:
+    try:
+        selection = await select_gemini(page, candidates, policy, ask, avoid=avoid, retry=feedback)
+    except LLMPermanentError as error:
+        _log_permanent_failure(error, page.page.page_no)
+        return None, "", _fallback_reason(error)
+    except LLMInvalidResponse as error:
+        return None, str(error), None
+    result = apply_gate(page, candidates, selection, policy)
+    if result.passed:
+        return result, "", None
+    reasons = sorted({item.reason for item in result.rejected})
+    return (
+        None,
+        f"survival_ratio={result.quality['survival_ratio']:.3f}; {', '.join(reasons)}",
+        None,
+    )
+
+
+def _fallback_reason(error: LLMPermanentError) -> FallbackReason:
+    return "llm_quota" if isinstance(error, LLMQuotaExhausted) else "llm_unavailable"
 
 
 def _log_permanent_failure(error: LLMPermanentError, page_no: int) -> None:
@@ -163,6 +197,7 @@ def _page_result(
     gate: GateResult | None,
     source: SelectionSource,
     attempts: int,
+    fallback_reason: FallbackReason | None,
 ) -> PageResult:
     accepted = gate.blanks if gate is not None and gate.passed else []
     result = redact(page.image, [blank.bbox for blank in accepted])
@@ -189,6 +224,7 @@ def _page_result(
         gate.quality["survival_ratio"] if gate is not None else 0.0,
         candidates,
         gate,
+        fallback_reason,
     )
 
 
@@ -206,28 +242,50 @@ async def build(
     analysis: Mapping[str, str] | None,
     avoid_ids: dict[int, set[int]],
 ) -> AsyncIterator[PageResult]:
-    """Yield each finished page. Transient failures are left to the worker."""
+    """Yield each finished page. Transient failures are left to the worker.
+
+    쪽마다 도는 CPU 작업(선택·가리기·인코딩)은 스레드에서 해서 이벤트 루프를 막지 않는다.
+    쪽은 하나씩 처리하므로 같은 이미지·토큰을 두 스레드가 동시에 쓰지 않는다.
+
+    Gemini를 그만 부른 이유는 그 뒤에 나오는 PageResult.fallback_reason으로 알린다.
+    async generator는 값을 return할 수 없어서 쪽 결과에 싣는다.
+    """
     applied = _resolved_policy(policy, analysis)
     tokens = [page.tokens for page in pages]
     candidates = filter_candidates(tokens, applied)
     stats = build_doc_stats(tokens, candidates)
-    permanent_failure = False
+    stopped: FallbackReason | None = None
     for page, options in zip(pages, candidates, strict=True):
         number = page.tokens.page.page_no
         if number in skip_pages:
             continue
         if not page.has_text:
-            yield _page_result(page, options, None, "none", 0)
+            yield await asyncio.to_thread(_page_result, page, options, None, "none", 0, stopped)
             continue
         avoid = avoid_ids.get(number, set())
-        gate, attempts = None, 0
-        if ask_llm_for is not None and not permanent_failure:
-            gate, attempts, permanent_failure = await _try_gemini(
-                page.tokens, options, applied, ask_llm_for("select", number), avoid
+        gate, attempts, stopped = await _select_with_gemini(
+            page.tokens, options, applied, ask_llm_for, avoid, stopped
+        )
+        source: SelectionSource = "gemini"
+        if gate is None:
+            source = "rule"
+            selection = await asyncio.to_thread(
+                select_rule, page.tokens, options, applied, avoid, stats
             )
-        if gate is not None:
-            yield _page_result(page, options, gate, "gemini", attempts)
-            continue
-        selection = select_rule(page.tokens, options, applied, avoid, stats)
-        gate = apply_gate(page.tokens, options, selection, applied)
-        yield _page_result(page, options, gate, "rule", attempts)
+            gate = apply_gate(page.tokens, options, selection, applied)
+        yield await asyncio.to_thread(_page_result, page, options, gate, source, attempts, stopped)
+
+
+async def _select_with_gemini(
+    page: PageTokens,
+    candidates: PageCandidates,
+    policy: Policy,
+    ask_llm_for: Callable[[Literal["select"], int], AskSelectorLLM] | None,
+    avoid: set[int],
+    stopped: FallbackReason | None,
+) -> tuple[GateResult | None, int, FallbackReason | None]:
+    if ask_llm_for is None or stopped is not None:
+        return None, 0, stopped
+    return await _try_gemini(
+        page, candidates, policy, ask_llm_for("select", page.page.page_no), avoid
+    )

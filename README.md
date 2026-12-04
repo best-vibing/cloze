@@ -126,6 +126,10 @@ docker compose -f deploy/compose.yml pull
 docker compose -f deploy/compose.yml up -d
 ```
 
+운영 Compose는 Docker 게이트웨이 한 주소를 Uvicorn의 전달 헤더 신뢰 대상으로 설정한다. 네트워크 대역이 겹치면 `deploy/.env`에서 `CLOZE_PROXY_SUBNET`과 `CLOZE_PROXY_GATEWAY`를 함께 변경한다. 기존 Compose 네트워크의 IPAM이 달라지는 경우 `docker compose -f deploy/compose.yml down`으로 네트워크를 내린 뒤 다시 올린다. named volume은 유지된다.
+
+웹 회원가입을 켜기 전에 실제로 쓸 Serve 또는 Funnel HTTP 주소를 서로 다른 IP의 기기 두 대에서 호출해 API 접근 로그의 클라이언트 주소가 각각 다르게 표시되는지 확인한다. 확인한 환경에는 `deploy/.env`에 `CLOZE_SIGNUP_ENABLED=true`를 설정한다.
+
 - API는 `127.0.0.1:8000`에만 열린다. 바깥 노출은 호스트의 Tailscale이 맡는다. 개발 중에는 `tailscale serve --bg 8000`(같은 tailnet의 팀원만), 발표·리허설 때만 `tailscale funnel --bg 8000`(누구나), 끝나면 `tailscale funnel --bg off`.
 - 확인: `curl http://127.0.0.1:8000/health`가 `{"status":"ok"}`이고, 다른 팀원 기기에서 `https://<기기>.<tailnet>.ts.net/health`가 열리면 된다.
 - 되돌리기: `deploy/.env`의 `CLOZE_IMAGE_TAG`를 `sha-<이전 커밋>`으로 바꾸고 `up -d`. 마이그레이션은 추가만 하므로 옛 이미지도 새 테이블에서 돈다.
