@@ -50,6 +50,10 @@ select = ["E", "F", "I", "B", "UP", "C90"]
 # 강의 목표는 함수당 CC 5 이하. CI는 10을 넘으면 실패시키고, 5 초과는 리뷰에서 다룬다.
 max-complexity = 10
 
+[tool.coverage.run]
+# 업로드 PDF 검사(cloze/infra/pdf_probe.py)는 하위 프로세스에서 돌므로 그쪽도 측정한다.
+patch = ["subprocess"]
+
 [tool.mypy]
 python_version = "3.13"
 strict = true
