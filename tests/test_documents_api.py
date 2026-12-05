@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import time
+import unicodedata
 import uuid
 from collections.abc import Awaitable, Callable, Iterator, MutableMapping
 from pathlib import Path
@@ -141,10 +142,12 @@ def client(tmp_path: Path, enqueued: list[uuid.UUID]) -> Iterator[TestClient]:
         yield c
 
 
-def _upload(c: TestClient, key: str | None = None, pdf: bytes = PDF, **form: str) -> Any:
+def _upload(
+    c: TestClient, key: str | None = None, pdf: bytes = PDF, name: str = "a.pdf", **form: str
+) -> Any:
     headers = {"Idempotency-Key": key or str(uuid.uuid4())}
     return c.post(
-        "/documents", files={"file": ("a.pdf", pdf, "application/pdf")}, data=form, headers=headers
+        "/documents", files={"file": (name, pdf, "application/pdf")}, data=form, headers=headers
     )
 
 
@@ -190,6 +193,14 @@ def test_same_pdf_reuses_document_with_new_set(client: TestClient) -> None:
     second = _upload(client).json()
     assert second["document_id"] == first["document_id"]
     assert second["blank_set_id"] != first["blank_set_id"]
+
+
+def test_same_name_different_pdf_is_listed_with_number(client: TestClient) -> None:
+    _upload(client, name="강의.pdf")
+    # macOS 브라우저처럼 자모로 푼(NFD) 이름도 같은 이름으로 본다.
+    _upload(client, pdf=OTHER_PDF, name=unicodedata.normalize("NFD", "강의.pdf"))
+    names = [d["filename"] for d in client.get("/documents").json()]
+    assert names == ["강의 (1).pdf", "강의.pdf"]
 
 
 def test_bad_requests_are_rejected(client: TestClient) -> None:

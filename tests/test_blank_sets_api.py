@@ -158,7 +158,7 @@ class Seed:
             doc = DocumentRow(
                 owner_id=owner,
                 sha256=uuid.uuid4().hex,
-                filename="t.pdf",
+                filename=f"t-{uuid.uuid4().hex[:8]}.pdf",  # 같은 사용자의 이름은 고유하다
                 page_count=total,
                 size_bytes=1,
                 source_key="",

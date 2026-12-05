@@ -8,6 +8,7 @@
 import hashlib
 import logging
 import secrets
+import unicodedata
 import uuid
 from datetime import UTC, datetime
 from typing import Annotated, Literal
@@ -21,7 +22,7 @@ from cloze.api.errors import ApiError
 from cloze.api.pdf_check import check_pdf
 from cloze.config import Settings
 from cloze.infra.db.blank_sets import BlankSetRow, create_or_get_blank_set, find_by_idempotency_key
-from cloze.infra.db.documents import DocumentRow, save_document
+from cloze.infra.db.documents import FILENAME_MAX, DocumentRow, save_document
 from cloze.infra.db.users import UserRow
 from cloze.infra.storage import LocalStorage
 
@@ -123,7 +124,9 @@ async def upload(
         return await _accepted(db, existing, request_hash)
 
     pages = await check_pdf(pdf, settings)
-    filename = (file.filename or "document.pdf")[:255]
+    # macOS 브라우저는 한글 이름을 자모로 풀어(NFD) 보내기도 한다. 모아 쓰기(NFC)로 맞춰야
+    # 같은 이름을 같다고 보고 번호를 붙인다.
+    filename = unicodedata.normalize("NFC", file.filename or "document.pdf")[:FILENAME_MAX]
     storage: LocalStorage = request.app.state.storage  # create_app이 한 번 만든다(#127)
     document = await save_document(db, storage, user.id, filename, pdf, pages)
     # 같은 PDF를 늦게 올린 요청이 고유 인덱스에서 기다리지 않게 바로 커밋한다(save_document 참고).

@@ -17,7 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from cloze.config import load_settings
 from cloze.infra.db import make_engine, make_sessionmaker
-from cloze.infra.db.documents import DocumentRow, save_document
+from cloze.infra.db.documents import FILENAME_MAX, DocumentRow, numbered_filename, save_document
 from cloze.infra.db.users import UserRow
 from cloze.infra.storage import LocalStorage, source_key
 
@@ -65,6 +65,33 @@ def test_storage_put_failure_leaves_no_temp_file(
 def test_storage_rejects_keys_outside_root(tmp_path: Path, key: str) -> None:
     with pytest.raises(ValueError):
         LocalStorage(tmp_path / "root").put(key, b"x")
+
+
+# --- 겹친 이름의 번호 ---
+
+
+@pytest.mark.parametrize(
+    ("filename", "n", "expected"),
+    [
+        ("강의.pdf", 0, "강의.pdf"),
+        ("강의.pdf", 1, "강의 (1).pdf"),
+        ("강의.PDF", 12, "강의 (12).PDF"),
+        ("강의 (1).pdf", 1, "강의 (1) (1).pdf"),  # 사용자가 붙인 번호도 이름의 일부다
+        ("v1.2.pdf", 1, "v1.2 (1).pdf"),
+        ("README", 2, "README (2)"),
+        (".pdf", 1, ".pdf (1)"),
+        ("a." + "x" * 30, 1, "a." + "x" * 30 + " (1)"),  # 긴 꼬리는 확장자로 보지 않는다
+    ],
+)
+def test_numbered_filename(filename: str, n: int, expected: str) -> None:
+    assert numbered_filename(filename, n) == expected
+
+
+def test_numbered_filename_keeps_max_length_and_extension() -> None:
+    long_name = "가" * (FILENAME_MAX - 4) + ".pdf"
+    numbered = numbered_filename(long_name, 3)
+    assert len(numbered) == FILENAME_MAX
+    assert numbered.endswith("가 (3).pdf")
 
 
 # --- documents 테이블 ---
@@ -157,5 +184,56 @@ def test_concurrent_same_pdf_keeps_one_row_and_one_file(
             )
             assert count == 1
         assert _files(tmp_path) == [tmp_path / source_key(first.id)]  # 늦은 쪽 파일은 지워짐
+
+    _with_db(work)
+
+
+def test_same_name_different_pdf_gets_free_number(tmp_path: Path, insert_user: InsertUser) -> None:
+    storage = LocalStorage(tmp_path)
+
+    async def work(sessions: Sessions, users: list[uuid.UUID]) -> None:
+        alice, bob = await _users(sessions, insert_user, users, 2)
+        async with sessions() as s:
+            first = await save_document(s, storage, alice, "강의.pdf", PDF, 1)
+            # 사용자가 직접 "강의 (1).pdf"를 올려 두었으면 그 번호는 건너뛴다.
+            await save_document(s, storage, alice, "강의 (1).pdf", PDF + b"1", 1)
+            second = await save_document(s, storage, alice, "강의.pdf", PDF + b"2", 1)
+            other_user = await save_document(s, storage, bob, "강의.pdf", PDF + b"2", 1)
+            await s.commit()
+            assert second.filename == "강의 (2).pdf"
+            assert other_user.filename == "강의.pdf"  # 사용자마다 따로 센다
+
+            first.deleted_at = datetime.now(UTC)
+            await s.commit()
+            reused = await save_document(s, storage, alice, "강의.pdf", PDF + b"3", 1)
+            await s.commit()
+            assert reused.filename == "강의.pdf"  # 지운 문서의 이름은 다시 쓴다
+
+    _with_db(work)
+
+
+def test_concurrent_same_name_different_pdf_numbers_late_one(
+    tmp_path: Path, insert_user: InsertUser, wait_until_lock_wait: LockWait
+) -> None:
+    storage = LocalStorage(tmp_path)
+
+    async def work(sessions: Sessions, users: list[uuid.UUID]) -> None:
+        (owner,) = await _users(sessions, insert_user, users, 1)
+        async with sessions() as s1, sessions() as s2:
+            first = await save_document(s1, storage, owner, "a.pdf", PDF, 1)  # 커밋 전
+            pid = await s2.scalar(text("SELECT pg_backend_pid()"))
+            second = asyncio.create_task(save_document(s2, storage, owner, "a.pdf", PDF + b"x", 1))
+            try:
+                # 둘째가 이름 고유 인덱스에서 s1의 커밋을 기다린 뒤 이름을 다시 고르게 한다.
+                await wait_until_lock_wait(sessions, pid)
+                await s1.commit()
+                late = await second
+            finally:
+                second.cancel()
+            await s2.commit()
+            assert (first.filename, late.filename) == ("a.pdf", "a (1).pdf")
+        assert sorted(_files(tmp_path)) == sorted(
+            [tmp_path / source_key(first.id), tmp_path / source_key(late.id)]
+        )
 
     _with_db(work)
