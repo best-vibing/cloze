@@ -286,10 +286,10 @@ def _build_blank(
 ) -> GateBlank:
     # 구 정답은 토큰마다 앞뒤 부호를 떼고 공백으로 잇는다(CLI _answers와 같은 규칙).
     answer = " ".join(strip_punctuation(token.text) for token in unit)
-    variants = _clean_variants(slot.variants, answer, source)
+    variants, near_variants = _clean_variants(slot.variants, answer, source)
     hint = (slot.hint or "").strip()
     if not _plain_text(hint, 60) or any(
-        _contains_answer(hint, value) for value in (answer, *variants)
+        _contains_answer(hint, value) for value in (answer, *variants, *near_variants)
     ):
         hint = ""
     return GateBlank(
@@ -298,6 +298,7 @@ def _build_blank(
         type=slot.type,
         hint=hint or None,
         variants=variants,
+        near_variants=near_variants,
         answer=answer,
         order=order,
         answer_group=group,
@@ -309,21 +310,29 @@ def _contains_answer(hint: str, answer: str) -> bool:
     return normalize(answer) in normalize(hint) or _answer_key(answer) in _answer_key(hint)
 
 
-def _clean_variants(values: list[str], answer: str, source: str) -> list[str]:
-    """형식을 거른 뒤, 페이지 글(source, 토큰별 정규화 키를 공백으로 이은 것)에 나오는 것만 남긴다.
-    Gemini가 지어낸 말이 정답으로 인정되지 않게 하려는 것이다."""
-    variants: list[str] = []
+def _clean_variants(values: list[str], answer: str, source: str) -> tuple[list[str], list[str]]:
+    """형식을 거른 뒤 페이지 글(source, 토큰별 정규화 키를 공백으로 이은 것)에 나오는지로 나눈다.
+
+    나오는 것은 정답으로 인정하는 변형, 나오지 않는 것은 near로만 채점하는 변형이다.
+    Gemini가 지어낸 말을 정답으로 인정하지 않으면서, 페이지에 없는 정당한 약어·번역어
+    (예: 페이지의 "디옥시리보핵산"에 대한 "DNA")를 오답으로 만들지 않으려는 것이다.
+    source와 같은 규칙으로 비교하려고 변형 답도 단어마다 조사를 뗀다("세포의 핵" → "세포 핵").
+    """
+    on_page: list[str] = []
+    off_page: list[str] = []
     padded = f" {source} "
     seen = {_answer_key(answer)}
     for value in values:
         value = value.strip()
         key = _answer_key(value)
-        if len(key) > 1 and key not in seen and _plain_text(value, 40) and f" {key} " in padded:
-            seen.add(key)
-            variants.append(value)
-            if len(variants) == 5:
-                break
-    return variants
+        if len(key) <= 1 or key in seen or not _plain_text(value, 40):
+            continue
+        seen.add(key)
+        words = " ".join(_answer_key(word) for word in value.split())
+        (on_page if f" {words} " in padded else off_page).append(value)
+        if len(on_page) + len(off_page) == 5:
+            break
+    return on_page, off_page
 
 
 def _plain_text(text: str, limit: int) -> bool:

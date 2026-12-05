@@ -203,12 +203,39 @@ def test_clean_generated_text(hint: str, kept: str | None) -> None:
     assert result.blanks[0].variants == ["ATP", "motors", "units", "bodies", "engines"]
 
 
-def test_variants_not_in_page_text_are_dropped() -> None:
+def test_variants_not_in_page_text_are_graded_near() -> None:
     page = page_with("Mitochondria", "ATP", "powerhouse")
     chosen = selection(20)
     chosen.slots[0] = Slot(variants=["ATP", "powerhouse", "엉뚱한 말", "ATP synthase"])
     result = apply_gate(page, candidates(page), chosen, Policy(seed=1, density=100))
     assert result.blanks[0].variants == ["ATP", "powerhouse"]
+    assert result.blanks[0].near_variants == ["엉뚱한 말", "ATP synthase"]
+
+
+@pytest.mark.parametrize(
+    ("words", "variant"),
+    [
+        (("답안", "세포의", "핵"), "세포의 핵"),  # 안쪽 단어의 조사도 단어마다 뗀다
+        (("답안", "자유도", "분석"), "자유도 분석"),
+        (("답안", "Mitochondria,"), "mitochondria"),  # 부호·대소문자
+    ],
+)
+def test_variant_on_page_matches_word_by_word(words: tuple[str, ...], variant: str) -> None:
+    page = page_with(*words)
+    chosen = selection(20)
+    chosen.slots[0] = Slot(variants=[variant])
+    result = apply_gate(page, candidates(page), chosen, Policy(seed=1, density=100))
+    assert result.blanks[0].variants == [variant]
+    assert result.blanks[0].near_variants == []
+
+
+def test_abbreviation_not_on_page_is_kept_as_near() -> None:
+    page = page_with("디옥시리보핵산", "구조")
+    chosen = selection(20)
+    chosen.slots[0] = Slot(variants=["DNA"])
+    result = apply_gate(page, candidates(page), chosen, Policy(seed=1, density=100))
+    assert result.blanks[0].variants == []
+    assert result.blanks[0].near_variants == ["DNA"]
 
 
 def line(*lines: tuple[str, ...]) -> PageTokens:

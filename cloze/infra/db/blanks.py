@@ -38,6 +38,7 @@ class BlankRow(Base):
     # 서버 전용. 채점·정답 보기 밖에서는 내보내지 않는다(계약 4절).
     answer: Mapped[str] = mapped_column(Text)
     variants: Mapped[list[str]] = mapped_column(ARRAY(Text))
+    near_variants: Mapped[list[str]] = mapped_column(ARRAY(Text), server_default="{}")
     answer_group: Mapped[int | None]
 
 

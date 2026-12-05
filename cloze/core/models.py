@@ -99,6 +99,8 @@ class _BlankFields(BaseModel):
     hint: str | None
     answer: str
     variants: list[str]
+    # 페이지 글에 없는 변형 답. 정답으로 인정하지 않고 near로 채점한다(#189).
+    near_variants: list[str] = Field(default_factory=list)
     # [가설] 계약 1.4 예시에는 null만 있어 묶음 번호를 정수로 두었다. 같은 페이지 안에서만 묶는다.
     answer_group: int | None
     # 페이지 안 읽는 순서(줄 → x좌표). 계약 4절에는 있고 1.4 예시에는 없다.

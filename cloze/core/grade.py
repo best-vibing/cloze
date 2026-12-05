@@ -31,7 +31,8 @@ class AnswerKey:
 
     Attributes:
         answer (str): 정답. 선택된 토큰의 원문이다.
-        variants (tuple[str, ...]): 검증을 통과한 약어·동의어.
+        variants (tuple[str, ...]): 검증을 통과한 약어·동의어. 같으면 ``correct``.
+        near_variants (tuple[str, ...]): 페이지 글에 없는 변형. 같으면 ``near``.
         type (BlankType): 빈칸 종류. ``"number"`` 면 숫자로도 비교한다.
         answer_group (str | int | None): 같은 값끼리는 입력을 서로 바꿔 넣어도 맞다.
     """
@@ -40,6 +41,7 @@ class AnswerKey:
     variants: tuple[str, ...] = ()
     type: BlankType = "term"
     answer_group: str | int | None = None
+    near_variants: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -185,6 +187,8 @@ def judge(given: str, key: AnswerKey) -> Verdict:
     # (변형 수가 칸마다 달라 near가 들쭉날쭉해진다. 설계 1.1 4단계).
     if key.type == "number":
         return "wrong"
+    if any(_same_text(given, value) for value in key.near_variants):
+        return "near"
     g, e = normalize(given), normalize(key.answer)
     if g and len(e) >= NEAR_MIN_LEN and edit_distance(g, e) <= NEAR_MAX_DISTANCE:
         return "near"

@@ -48,6 +48,7 @@ def _contract_blank() -> dict[str, object]:
         "type": "term",
         "hint": "세포 소기관",
         "variants": [],
+        "near_variants": [],
         "answer_group": None,
         "style": {"font_size_ratio": 0.025, "font_color": "#1a1a1a", "bg_color": "#ffffff"},
         "order": 1,

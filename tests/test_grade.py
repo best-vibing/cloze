@@ -21,6 +21,9 @@ JUDGE_CASES: list[tuple[str, AnswerKey, Verdict, str]] = [
     # 2단계: 변형 목록
     ("ER", AnswerKey("endoplasmic reticulum", variants=("ER",)), "correct", "약어 변형"),
     ("소포체", AnswerKey("endoplasmic reticulum", variants=("ER", "소포체")), "correct", "동의어"),
+    ("DNA", AnswerKey("디옥시리보핵산", near_variants=("DNA",)), "near", "페이지 밖 변형"),
+    ("dna는", AnswerKey("디옥시리보핵산", near_variants=("DNA",)), "near", "조사·대소문자"),
+    ("RNA", AnswerKey("디옥시리보핵산", near_variants=("DNA",)), "wrong", "다른 말은 틀림"),
     # 3단계: 숫자
     ("1,665", AnswerKey("1665", type="number"), "correct", "천 단위 쉼표"),
     ("3.141", AnswerKey("3.14", type="number"), "correct", "유효숫자 범위 안(±0.005)"),

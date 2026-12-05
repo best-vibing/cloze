@@ -46,13 +46,24 @@ async def load_answer_keys(session: AsyncSession, set_id: uuid.UUID) -> dict[str
     """세트의 모든 빈칸 정답. 키는 blank_id 문자열이다. 채점 API 밖에서 부르지 않는다."""
     result = await session.execute(
         select(
-            BlankRow.id, BlankRow.answer, BlankRow.variants, BlankRow.type, BlankRow.answer_group
+            BlankRow.id,
+            BlankRow.answer,
+            BlankRow.variants,
+            BlankRow.near_variants,
+            BlankRow.type,
+            BlankRow.answer_group,
         ).where(BlankRow.set_id == set_id)
     )
     keys: dict[str, AnswerKey] = {}
     for row in result:
         blank_type: BlankType = row.type  # gate가 text·number·term 세 값만 쓴다(core/models)
-        keys[str(row.id)] = AnswerKey(row.answer, tuple(row.variants), blank_type, row.answer_group)
+        keys[str(row.id)] = AnswerKey(
+            row.answer,
+            tuple(row.variants),
+            blank_type,
+            row.answer_group,
+            near_variants=tuple(row.near_variants),
+        )
     return keys
 
 
