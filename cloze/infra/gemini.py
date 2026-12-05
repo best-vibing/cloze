@@ -32,7 +32,8 @@ from cloze.infra.gemini_errors import (
     raise_detached,
     rate_limit_exhausted,
 )
-from cloze.infra.gemini_schema import JSONObject, validated_token_count
+from cloze.infra.gemini_schema import JSONObject as JSONObject
+from cloze.infra.gemini_schema import validated_token_count
 
 type AttemptOutcome = Literal["ok", "invalid", "transient", "permanent", "quota"]
 
