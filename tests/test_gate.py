@@ -229,6 +229,15 @@ def test_variant_on_page_matches_word_by_word(words: tuple[str, ...], variant: s
     assert result.blanks[0].near_variants == []
 
 
+def test_part_of_phrase_answer_is_not_a_variant() -> None:
+    page = line(("ATP", "synthase", "makes", "energy"))
+    chosen = Selection(spans=[[0, 1]], slots=[Slot(variants=["ATP", "synthase"])], source="gemini")
+    result = apply_gate(page, candidates(page), chosen, Policy(seed=1, density=100))
+    assert result.blanks[0].answer == "ATP synthase"
+    assert result.blanks[0].variants == []
+    assert result.blanks[0].near_variants == []
+
+
 def test_abbreviation_not_on_page_is_kept_as_near() -> None:
     page = page_with("디옥시리보핵산", "구조")
     chosen = selection(20)

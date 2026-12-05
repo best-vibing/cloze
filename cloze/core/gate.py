@@ -322,17 +322,28 @@ def _clean_variants(values: list[str], answer: str, source: str) -> tuple[list[s
     off_page: list[str] = []
     padded = f" {source} "
     seen = {_answer_key(answer)}
+    answer_words = [_answer_key(word) for word in answer.split()]
     for value in values:
         value = value.strip()
         key = _answer_key(value)
         if len(key) <= 1 or key in seen or not _plain_text(value, 40):
             continue
         seen.add(key)
-        words = " ".join(_answer_key(word) for word in value.split())
+        value_words = [_answer_key(word) for word in value.split()]
+        # 정답 구의 일부("ATP synthase"의 "ATP")는 다른 답이므로 어느 목록에도 넣지 않는다.
+        if _is_sub_phrase(value_words, answer_words):
+            continue
+        words = " ".join(value_words)
         (on_page if f" {words} " in padded else off_page).append(value)
         if len(on_page) + len(off_page) == 5:
             break
     return on_page, off_page
+
+
+def _is_sub_phrase(part: list[str], whole: list[str]) -> bool:
+    """part가 whole보다 짧고 whole 안에 이어진 단어로 들어 있는가."""
+    n = len(part)
+    return n < len(whole) and any(whole[i : i + n] == part for i in range(len(whole) - n + 1))
 
 
 def _plain_text(text: str, limit: int) -> bool:
