@@ -17,6 +17,9 @@
 | `scripts/gemini_429_probe.py` | `_probe` 8→5 | 키 조회와 오류 보고를 분리했습니다. 모의 전송에서 첫 429를 한 번 보고하고 이후 요청이 중단되며 연결이 닫히는 것을 확인했습니다. |
 | `tests/test_blank_sets_api.py` | `blank_set` 7→5 | 가림 페이지·빈칸 행을 만드는 준비 코드를 분리했습니다. PostgreSQL을 붙인 API 테스트 32개가 통과했습니다. |
 | `tests/test_gemini.py` | 재진입 테스트 6→5 | 재진입 거절 검증을 분리했습니다. Gemini 경계 테스트 71개가 통과했습니다. |
+| `cloze/core/noncontent.py` (#191) | MI 18.76→44.47, `_is_cover` CC 36 분해 | 줄 측정은 `line_shape.py`, 표지·마지막 장 판정은 `cover_rules.py`로 나눴습니다. 기존 이름은 원래 모듈에서 그대로 import됩니다. |
+| `cloze/cli/label_sheet.py` (#191) | MI 14.98→37.21 | 시트 검증은 `label_sheet_check.py`, 파이프라인 결과 읽기는 `label_sheet_pipeline.py`로 나눴습니다. |
+| `cloze/infra/gemini.py` (#191) | MI 23.37→32.98 | 429 분류는 `gemini_errors.py`, 응답 검증은 `gemini_schema.py`로 나눴습니다. 세 파일 모두 전체 pytest 1,359개가 전후 통과했고, 커버리지는 94.27%→94.32%(같은 설정, `patch = ["subprocess"]`)였습니다. `pdf_rows` 출력은 PDF 23개에서 전후 바이트가 같았습니다. |
 
 ## 실제 실행
 

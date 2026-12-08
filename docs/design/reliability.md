@@ -10,7 +10,7 @@
 | 워커가 처리 중 죽음(배포, 메모리 초과) | RedisStreamBroker의 ack·재배달 | ack가 없으면 `idle_timeout` 후 다른 워커가 넘겨받아 재실행 [확인] |
 | Gemini 5xx·408·타임아웃·네트워크 | `infra/gemini` | 대기 시간을 점점 늘리며(지수 백오프 + 무작위 지연) 같은 호출을 재시도. 최초 포함 최대 3회 [가설] |
 | Gemini 429 분당 한도(RPM·TPM), 또는 어느 한도인지 모름 | `infra/gemini` | 응답의 `RetryInfo.retryDelay`만큼(없으면 지수 백오프) 기다린 뒤 재시도. 횟수와 대기 합계 상한은 [`Settings.gemini_rate_limit_*`](../../cloze/config.py). 끝내 실패하면 분당 한도는 `LLMTransientError`, 모르는 한도는 하루 한도로 보고 `LLMQuotaExhausted` [확인, 무료 등급 실측]. 모르는 한도로 끝난 경우는 아래 한도 플래그를 `Settings.gemini_unknown_quota_block_s`(기본 15분 [가설]) 동안 세운다 |
-| Gemini 429 하루 한도(RPD) | `infra/gemini` → 파이프라인 | `QuotaFailure.quotaId`에 `PerDay`가 있으면 재시도하지 않고 `LLMQuotaExhausted`(`LLMPermanentError`의 하위 타입)로 올린다([`infra/gemini`](../../cloze/infra/gemini.py)). 파이프라인은 아래 영구 오류 줄과 같이 처리하고, 그만 부른 쪽부터 `PageResult.fallback_reason`에 `llm_quota`를 싣는다([`core/pipeline`](../../cloze/core/pipeline.py), 회귀 테스트 [`test_pipeline.py`](../../tests/test_pipeline.py)). 워커는 이 값을 세트의 `fallback_reason`에 저장하고 세트 조회가 내보낸다(아래 영구 오류 줄). 하루 한도는 프로젝트·모델마다 세고 태평양 시간 자정에 초기화된다(출처의 Rate limits) [가설: 하루 한도 응답은 아직 실측하지 못함. 실측은 하지 않기로 함, [#148](https://github.com/best-vibing/cloze/issues/148)] |
+| Gemini 429 하루 한도(RPD) | `infra/gemini` → 파이프라인 | `QuotaFailure.quotaId`에 `PerDay`가 있으면 재시도하지 않고 `LLMQuotaExhausted`(`LLMPermanentError`의 하위 타입)로 올린다(오류 분류는 [`infra/gemini_errors`](../../cloze/infra/gemini_errors.py)의 `classify_api_error`). 파이프라인은 아래 영구 오류 줄과 같이 처리하고, 그만 부른 쪽부터 `PageResult.fallback_reason`에 `llm_quota`를 싣는다([`core/pipeline`](../../cloze/core/pipeline.py), 회귀 테스트 [`test_pipeline.py`](../../tests/test_pipeline.py)). 워커는 이 값을 세트의 `fallback_reason`에 저장하고 세트 조회가 내보낸다(아래 영구 오류 줄). 하루 한도는 프로젝트·모델마다 세고 태평양 시간 자정에 초기화된다(출처의 Rate limits) [가설: 하루 한도 응답은 아직 실측하지 못함. 실측은 하지 않기로 함, [#148](https://github.com/best-vibing/cloze/issues/148)] |
 | 한도 플래그(위 두 줄의 `LLMQuotaExhausted` 뒤) | `infra/gemini` | 생성 요청이 `LLMQuotaExhausted`로 끝나면 모델 이름을 키로 플래그를 세운다. 만료는 하루 한도면 다음 태평양 시간(`America/Los_Angeles`) 자정, 모르는 한도면 위의 짧은 시간이다. 만료 전의 `ask_llm`은 전송 없이 바로 `LLMQuotaExhausted`를 올리고 `on_attempt`도 부르지 않는다(실제 요청이 아니므로 `llm_calls`에 남지 않는다). 재시도를 기다리던 요청도 다시 보내기 전에 플래그를 보고, 그사이 다른 요청이 플래그를 세웠으면 더 보내지 않고 `LLMQuotaExhausted`로 끝난다. `count_tokens`는 막지 않는다. 그래서 다음 세트와, 자동 분석이 한도에 걸린 세트의 쪽 선택도 Gemini를 부르지 않고 규칙 기반으로 간다. 저장소는 주입받는다([`QuotaFlagStore`](../../cloze/infra/gemini.py)). 주지 않으면 그 클라이언트만 쓰는 메모리 저장소(CLI·테스트용)다. 워커가 여러 프로세스에서 플래그를 함께 보는 저장소는 [`RedisQuotaFlagStore`](../../cloze/infra/quota_flags.py)다. 키 `cloze:gemini:quota:<모델 이름>`에 만료 시각을 두고 같은 시각까지 TTL을 걸며, 늦은 만료를 남기는 비교와 쓰기는 Lua 스크립트 하나로 원자적으로 한다. Redis가 멈추거나 끊기면 0.5초 [가설] 안에 포기하고 재시도하지 않으며, 플래그가 없는 것으로 보고 Gemini를 부른다(예외를 올리지 않고 WARNING 로그에 예외 종류만 남긴다). 워커는 세트마다 이 저장소를 만들어 `GeminiClient`에 넘기고 작업이 끝나면 닫는다([`cloze/worker/__init__.py`](../../cloze/worker/__init__.py)의 `process_set`). 그래서 앞 세트가 세운 플래그를 다음 세트와 다른 워커 프로세스가 본다. 테스트 [`test_gemini_quota_flag.py`](../../tests/test_gemini_quota_flag.py)(서머타임 시작·종료일 포함), [`test_quota_flags_redis.py`](../../tests/test_quota_flags_redis.py)(실제 Redis. CI는 Redis를 함께 띄운다), 워커 연결은 [`test_worker_run.py`](../../tests/test_worker_run.py) |
 | 위 재시도가 모두 실패, 네트워크 끊김 | `SimpleRetryMiddleware` | `LLMTransientError` 같은 일시적 오류 예외를 던지면 같은 인자로 작업을 다시 보냄. `retry_on_error=True` 라벨이 붙은 작업에만 적용 [확인]. 몇 번까지 다시 할지는 1.1의 `run_count`가 정한다. 재실행 시 끝난 페이지는 건너뛴다(3절 5번) |
 | 인증 실패·설정 오류·없는 모델 | 파이프라인 내부 | `LLMPermanentError`. 그 세트의 남은 페이지는 규칙 기반 선택기로 만든다(분석이면 기본 방식). 운영 경보 수단은 아직 없어서, Gemini를 그만 부르기로 한 쪽에서 세트마다 로그를 한 번 남긴다(하루 한도는 WARNING, 그 밖은 ERROR. [`core/pipeline`](../../cloze/core/pipeline.py)). 그만 부른 쪽부터 `PageResult.fallback_reason`에 `llm_unavailable`을 싣는다. 워커는 쪽을 저장하는 트랜잭션에서 세트의 `fallback_reason`이 비어 있을 때만 이 값을 쓴다. 처음 정해진 값은 같은 실행에서도, 재실행·겹친 실행에서도 바꾸지 않는다([`worker/run`](../../cloze/worker/run.py)의 `_save_fallback_reason`, 테스트 [`test_worker_run.py`](../../tests/test_worker_run.py)). 사용자에게는 `GET /blank-sets/{id}`의 코드값으로 알린다([데이터 계약](data-contract.md) 2절). 자료 분석 단계의 실패(응답 형식·허용값 오류 포함)는 기본 방식으로 넘어가며 예외 종류만 WARNING 로그로 남기고, 사용자에게 나가는 이유(`preset_reason`)는 고정 문장이다([`core/analyze`](../../cloze/core/analyze.py)의 `CALL_FAILED_REASON`). 다시 해도 같으므로 재시도하지 않는다. "LLM 장애로 서비스가 멈추지 않는다"는 원칙을 따른다 |
@@ -71,15 +71,15 @@ Stream 방식은 "최소 한 번 실행"이므로 같은 작업이 두 번 돌 �
 
 1. 작업 시작 시 Postgres에서 빈칸 세트 상태를 확인하고, 이미 끝 상태(`done`·`partial`·`failed`)면 아무것도 하지 않고 종료(ack).
 2. 빈칸·정답 저장은 빈칸 세트 ID 기준 upsert(또는 삭제 후 삽입을 한 트랜잭션으로).
-3. 이미지 키를 `blank_sets/{세트 ID}/page_{번호}.webp`처럼 고정해서 덮어써도 무해하게.
+3. 이미지 키를 `documents/{문서 ID}/blank_sets/{세트 ID}/{번호}.webp`([`storage.redacted_key`](../../cloze/infra/storage.py))로 고정해서 덮어써도 무해하게.
 4. 모든 저장이 끝난 뒤에 상태를 `done`으로 바꾸고, 그다음 ack.
 5. 페이지 하나가 끝날 때마다 그 페이지의 빈칸과 `blank_set_pages` 행을 한 트랜잭션으로 저장한다. 재실행 시 `blank_set_pages`에 행이 있는 페이지는 건너뛴다. 그래서 중복 실행되어도 Gemini는 아직 끝나지 않은 페이지만 부른다.
-6. 페이지를 저장하기 전에 문서의 `deleted_at`을 확인한다. 삭제 표시가 있으면 저장하지 않고 `failed`(`document_deleted`)로 기록한 뒤 작업을 끝낸다(ack). 실제 삭제는 정리 작업이 맡는다(실행 주기는 보관 기간과 함께 결정).
+6. 페이지를 저장하기 전에 문서의 `deleted_at`을 확인한다. 삭제 표시가 있으면 저장하지 않고 `failed`(`document_deleted`)로 기록한 뒤 작업을 끝낸다(ack). 실제 삭제는 정리 작업이 맡는다(실행 주기는 보관 기간과 함께 결정). v1에는 정리 작업이 없다(#30).
 7. 자동 모드의 분석 결과(`preset_applied`, `analysis`)는 **페이지를 처리하기 전에** 세트에 저장한다. 재실행 때는 분석을 다시 부르지 않고 저장된 값을 쓴다. 다시 부르면 LLM 결과가 달라져, 앞서 끝난 페이지와 남은 페이지가 서로 다른 방식으로 만들어질 수 있다.
 
 ## 4. 결과 백엔드
 
-`RedisAsyncResultBackend`는 디버깅용으로만 쓰고 결과 만료 시간을 설정해 Redis에 결과가 계속 쌓이지 않게 한다(설정 파라미터 이름은 구현 시 확인 [미확인]). 상태 조회 API는 결과 백엔드를 읽지 않는다.
+결과 백엔드는 붙이지 않았다([`cloze/worker/__init__.py`](../../cloze/worker/__init__.py)의 브로커에 결과 백엔드 설정이 없다). 그래서 Redis에 작업 결과가 쌓이지 않는다. 상태 조회 API는 Postgres만 읽는다.
 
 ## 5. 한도
 
@@ -122,7 +122,7 @@ Stream 방식은 "최소 한 번 실행"이므로 같은 작업이 두 번 돌 �
 | 워커 수 | 1 | 시연 기기 메모리가 허락하는 만큼(2~3) | 동시에 처리 |
 | 서비스 전체 하루 Gemini 호출 | 실측 후 결정 | **그대로** | 비용 상한은 발표 때도 유지 |
 
-계정을 같이 쓰면 "내 문서"에 다른 청중의 업로드가 보인다. 발표 때 샘플 PDF만 쓰도록 안내하고, 끝나면 시연 계정을 지운다(`delete-user`로 문서와 세션까지 정리).
+계정을 같이 쓰면 "내 문서"에 다른 청중의 업로드가 보인다. 발표 때 샘플 PDF만 쓰도록 안내하고, 끝나면 시연 계정을 지운다. 문서와 세션까지 정리할 `delete-user`는 아직 구현되지 않았다([`cloze/cli/accounts.py`](../../cloze/cli/accounts.py)).
 
 **제약:** 동시 호출 상한 4 × 워커 수가 사용하는 Gemini 요금제의 분당 요청 한도(RPM)보다 작아야 한다.
 
@@ -130,13 +130,13 @@ Stream 방식은 "최소 한 번 실행"이므로 같은 작업이 두 번 돌 �
 
 | 항목 | 상태 |
 |---|---|
-| `RedisAsyncResultBackend` 만료 설정 방법 | [미확인] |
+| `RedisAsyncResultBackend` 만료 설정 방법 | 해당 없음(결과 백엔드를 쓰지 않음, 4절) |
 | 30쪽 처리 시간 실측 → 작업 제한 시간·`idle_timeout` 조정 | 로드맵 5단계에서 측정 |
 | 사용할 Gemini 요금제의 분당 요청 한도(RPM) | [미확인] |
-| taskiq 워커의 동시 작업 수 설정 옵션 이름 | [미확인] |
+| taskiq 워커의 동시 작업 수 설정 옵션 이름 | `--max-async-tasks`([`deploy/compose.yml`](../../deploy/compose.yml)의 `worker`) |
 | 한도 초기값(5절) | 스파이크 실측 후 조정 |
 | Funnel이 실제 접속 IP를 헤더로 넘기는지 | [확인 필요] 1주차 Funnel 시험 때 |
-| Secure 쿠키가 로컬 개발(`http://localhost`)에서 붙는지 | [확인 필요] 안 되면 `COOKIE_SECURE`를 끔 |
+| Secure 쿠키가 로컬 개발(`http://localhost`)에서 붙는지 | [확인 필요] 안 되면 `CLOZE_COOKIE_SECURE`를 끔 |
 | 시연 기기에서 워커 몇 개까지 돌릴 수 있는지 | 5주차에 실측 |
 
 ## 출처

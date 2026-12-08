@@ -223,9 +223,9 @@ permanent로 전달한다. 종료는 자동 재시도하거나 생성 기록을 
 }
 ```
 
-**인증:** 웹 페이지, 헬스 체크, `/auth/login`, 활성화된 `/auth/signup`은 세션 없이 접근할 수 있다. 인증이 필요한 요청은 서버가 사용자의 존재와 쿠키의 `session_version`을 확인한다. 상태를 바꾸는 요청은 `Origin`이 자기 주소(설정 `CLOZE_PUBLIC_ORIGIN`)일 때만 받는다(CSRF 방어). 헤더가 없거나 다르면 `forbidden_origin`. 쿠키의 Secure 속성은 설정 `COOKIE_SECURE`(기본 켬)로 로컬 개발에서만 끌 수 있다.
+**인증:** 웹 페이지, 헬스 체크, `/auth/login`, 활성화된 `/auth/signup`은 세션 없이 접근할 수 있다. 인증이 필요한 요청은 서버가 사용자의 존재와 쿠키의 `session_version`을 확인한다. 상태를 바꾸는 요청은 `Origin`이 자기 주소(설정 `CLOZE_PUBLIC_ORIGIN`)일 때만 받는다(CSRF 방어). 헤더가 없거나 다르면 `forbidden_origin`. 쿠키의 Secure 속성은 설정 `CLOZE_COOKIE_SECURE`(기본 켬)로 로컬 개발에서만 끌 수 있다.
 
-**계정 관리:** 기본값은 CLI 발급이다([ADR-014](../decisions/ADR-014-optional-web-signup.md)). `CLOZE_SIGNUP_ENABLED=true`로 회원가입을 켜면 IP별 가입 시도를 제한한다. 횟수는 `CLOZE_SIGNUP_LIMIT`, 시간은 초 단위의 `CLOZE_SIGNUP_WINDOW_S`로 설정하며 기본값은 [설정 코드](../../cloze/config.py)를 따른다. 운영 Compose에서는 신뢰한 게이트웨이가 전달한 클라이언트 IP를 사용한다. 전달 헤더가 없으면 직접 연결 주소를 사용하므로 같은 프록시를 거치는 요청이 한도를 공유한다. 가입 아이디는 대소문자를 구분하고 영문·숫자·밑줄·하이픈 3~64자다. 표시 이름은 앞뒤 공백을 제외하고 1~64자, 비밀번호는 8~256자이며 공백을 보존한다. CLI의 `create-user`는 아이디·비밀번호·표시 이름으로 계정을 만들고, `set-password`는 비밀번호를 재설정하면서 기존 세션을 끊는다. `delete-user`는 구현 예정이다. 계정을 삭제하면 기존 세션을 즉시 끊고, 사용자 문서에는 삭제 표시를 남겨 정리 작업이 실제로 삭제하도록 한다.
+**계정 관리:** 기본값은 CLI 발급이다([ADR-014](../decisions/ADR-014-optional-web-signup.md)). `CLOZE_SIGNUP_ENABLED=true`로 회원가입을 켜면 IP별 가입 시도를 제한한다. 횟수는 `CLOZE_SIGNUP_LIMIT`, 시간은 초 단위의 `CLOZE_SIGNUP_WINDOW_S`로 설정하며 기본값은 [설정 코드](../../cloze/config.py)를 따른다. 운영 Compose에서는 신뢰한 게이트웨이가 전달한 클라이언트 IP를 사용한다. 전달 헤더가 없으면 직접 연결 주소를 사용하므로 같은 프록시를 거치는 요청이 한도를 공유한다. 가입 아이디는 대소문자를 구분하고 영문·숫자·밑줄·하이픈 3~64자다. 표시 이름은 앞뒤 공백을 제외하고 1~64자, 비밀번호는 8~256자이며 공백을 보존한다. CLI의 `create-user`는 아이디·비밀번호·표시 이름으로 계정을 만들고, `set-password`는 비밀번호를 재설정하면서 기존 세션을 끊는다. `delete-user`는 아직 구현되지 않았다([`cloze/cli/accounts.py`](../../cloze/cli/accounts.py)). 계획은 계정을 삭제하면 기존 세션을 즉시 끊고, 사용자 문서에는 삭제 표시를 남겨 정리 작업이 실제로 삭제하도록 한다.
 
 `fallback_reason`(`null`·`"llm_quota"`·`"llm_unavailable"`)은 모든 상태에 들어간다([#148](https://github.com/best-vibing/cloze/issues/148)). Gemini를 하루 한도나 영구 오류로 그만 부르고 규칙 기반으로 만든 쪽이 그 세트에 있으면 그 이유이고, 없으면 `null`이다. 서버는 코드값만 내보내고 화면 문구는 프론트가 코드별로 정한다. 워커가 쪽 결과(1.4 아래)에서 처음 나온 값을 저장하고, 재실행해도 지우거나 바꾸지 않는다. 재실행은 끝난 쪽을 건너뛰어 그 쪽의 이유를 다시 알 수 없기 때문이다([`cloze/worker/run.py`](../../cloze/worker/run.py)의 `_save_fallback_reason`).
 
@@ -274,11 +274,11 @@ permanent로 전달한다. 종료는 자동 재시도하거나 생성 기록을 
 | `invalid_request` | 422 | 요청 값이 계약과 다름(없는 프리셋 값, 헤더 누락 등) |
 | `encrypted_pdf` | 422 | 암호화되었거나 JavaScript가 포함된 PDF. 열기 암호뿐 아니라 권한(소유자) 암호만 걸린 파일도 받지 않는다(본문 글자를 뽑아 빈칸을 만들기 때문). 메시지는 열기 암호·권한 제한·스크립트를 나눠 보여 준다 |
 | `too_many_pages` | 422 | 쪽수 상한 초과 |
-| `daily_limit_exceeded` | 429 | 사용자 하루 처리 쪽수 초과 |
-| `too_many_running` | 429 | 사용자의 진행 중 세트 수 초과 |
+| `daily_limit_exceeded` | 429 | 사용자 하루 처리 쪽수 초과. 판정 함수만 있고 API 연결은 아직 없다([신뢰성 설계](reliability.md) 5절) |
+| `too_many_running` | 429 | 사용자의 진행 중 세트 수 초과. API 연결은 아직 없다 |
 | `too_many_login_attempts` | 429 | 로그인 실패가 짧은 시간에 반복됨 |
 | `too_many_signup_attempts` | 429 | 같은 IP의 가입 시도가 짧은 시간에 반복됨 |
-| `service_limit_exceeded` | 503 | 서비스 전체의 하루 Gemini 호출 상한 초과. 작업을 등록하지 않고 거절한다 |
+| `service_limit_exceeded` | 503 | 서비스 전체의 하루 Gemini 호출 상한 초과. 작업을 등록하지 않고 거절한다. API 연결은 아직 없다 |
 | `queue_unavailable` | 503 | 작업 큐(Redis)에 등록하지 못함. 만든 세트를 지웠으므로 같은 `Idempotency-Key`로 다시 보내면 새로 만든다 |
 
 한도의 초기값은 [신뢰성 설계](reliability.md) 5절에 둔다.
@@ -289,7 +289,7 @@ permanent로 전달한다. 종료는 자동 재시도하거나 생성 기록을 
 `llm_calls`에 저장할 수 있다. 각 기록에 `set_id`, `page_no`, `kind`, `created_at`을
 워커가 붙인다. `attempt`는 개별 ask_llm 내 번호이므로 파이프라인의 재호출은 워커가 구분한다.
 동시 작업은 별도 리스트/콜백을 사용한다. 키·프롬프트·응답 본문·원본 예외는 저장하지 않는다.
-DB 저장과 콜백 실패 복구는 이번 변경 범위에 포함하지 않는다.
+워커는 모은 기록을 `finally`에서 `llm_calls`에 저장하고, 저장에 실패하면 로그만 남긴다([`cloze/worker/run.py`](../../cloze/worker/run.py)의 `_save_calls`).
 
 ```
 users 1─N documents 1─N blank_sets 1─N blanks

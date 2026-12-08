@@ -2,7 +2,7 @@
 
 - 작성일: 2026-10-27
 - 수정: 2026-11-11 D2를 정답 보호(보안)에서 풀이 중 정답 노출 방지(학습 품질)로 바로잡음. 2026-10-28 아키텍처 드라이버·품질 목표·스타일·패턴·택틱(0장) 추가. 2026-10-27 제작 방식 선택·자료 분석·품질 게이트 추가, 출처를 공식 문서로 교체. 같은 날 결정은 ADR로, 세부는 상세 설계서로 분리. 코드 구조·식별자·API·데이터 모델·재사용·한도 추가(3.1~3.5). 이후 데이터 계약 보강(단계 계약, 정책, 오류 구분, 요청 키), 끝나지 않는 상태·삭제 후 재업로드·추출 버전·LLM 호출 기록 보강
-- 상태: **아키텍처 확정(구현 전).** 코드는 아직 없다.
+- 상태: **아키텍처 확정, 구현됨.** 세부 동작은 코드([`cloze/`](../cloze/))가 기준이다.
 - 결정의 배경·검토한 선택지는 [아키텍처 결정 기록(ADR)](decisions/)에 결정마다 한 파일로 둔다. 이 문서의 결정 표는 요약이다.
 - 표기: **[확인]** = 출처로 확인함. **[미확인]** = 구현 전에 확인 필요. **[권장]** = 제안했으나 팀 확정 전.
 
@@ -46,7 +46,7 @@ ADR-004(업로드할 때 제작 방식 선택)는 D3의 "작업 하나·상태 �
 
 | 구분 | 이름 | 이 서비스에서 | 위하는 것 |
 |---|---|---|---|
-| 스타일 | 모듈러 모놀리스 | 코드베이스 하나, 프로세스 둘(API + 워커). 주기 작업 쪽지만 넣는 스케줄러 하나를 따로 띄운다([ADR-011](decisions/ADR-011-periodic-jobs-scheduler.md)) | D7 |
+| 스타일 | 모듈러 모놀리스 | 코드베이스 하나, 프로세스 둘(API + 워커). 주기 작업 쪽지만 넣는 스케줄러 하나를 따로 띄운다([ADR-011](decisions/ADR-011-periodic-jobs-scheduler.md)). v1은 정리 작업을 뺐으므로([#30](https://github.com/best-vibing/cloze/issues/30)) 스케줄러를 아직 띄우지 않는다 | D7 |
 | 스타일 | 파이프 앤 필터 | 추출 → 분석 → 선택 → 게이트 → 가림(`core/pipeline`) | D5, D7 |
 | 스타일 | 포트·어댑터 | `core`는 DB·네트워크·큐를 모르고 `infra`가 붙인다(3.4) | D7(CLI로 DB 없이 검증) |
 | 패턴 | 큐 기반 부하 평준화, 경쟁 소비자 | Redis Stream에 쌓고 워커 여러 개가 나눠 가짐 | D3 |
@@ -127,14 +127,14 @@ flowchart TB
 | 웹 프레임워크 | **FastAPI** | pydantic 계약에서 API 문서 자동 생성, asyncio 기본, 원래 앱 코드 재사용 → [ADR-009](decisions/ADR-009-web-framework-fastapi.md) |
 | LLM | **Gemini API 무료 티어**, 모델은 설정으로 교체 | 비용 0, 한·영과 구조화 출력 지원. 무료 티어 입력은 제품 개선에 쓰임 → [ADR-010](decisions/ADR-010-llm-gemini.md) |
 | 작업 상태의 기준 | **PostgreSQL** | Redis가 재시작돼도 진행 상태·부분 성공 정보가 남아야 함. Redis는 전달만 담당. SQLite 대신 고른 이유 → [ADR-008](decisions/ADR-008-database-postgresql.md) |
-| 결과 백엔드 | `RedisAsyncResultBackend`는 디버깅용 보조로만, 만료 시간 설정 | 상태 조회 API는 여기를 읽지 않음 |
-| 주기 작업 | 스케줄러(`taskiq scheduler`) 한 개가 쪽지만 등록하고 워커가 실행 | 워커 수를 늘려도 정리 작업이 중복 실행되지 않음 → [ADR-011](decisions/ADR-011-periodic-jobs-scheduler.md) |
+| 결과 백엔드 | 붙이지 않는다(브로커에 결과 백엔드 설정 없음, [`cloze/worker/__init__.py`](../cloze/worker/__init__.py)) | 상태 조회 API는 Postgres만 읽음 |
+| 주기 작업 | 스케줄러(`taskiq scheduler`) 한 개가 쪽지만 등록하고 워커가 실행. v1에는 등록할 정리 작업이 없어 스케줄러를 띄우지 않는다([#30](https://github.com/best-vibing/cloze/issues/30), [`deploy/compose.yml`](../deploy/compose.yml) 주석) | 워커 수를 늘려도 정리 작업이 중복 실행되지 않음 → [ADR-011](decisions/ADR-011-periodic-jobs-scheduler.md) |
 | 원본 PDF 경로 | 업로드 API가 검사 후 파일 저장소에 저장, 큐에는 세트 ID만 | 큐 메시지에 파일을 싣지 않음 |
 | 식별자 | 작업 ID = 빈칸 세트 ID, 모든 ID는 무작위 UUID, 남의 리소스는 404 | 멱등성·상태 조회 키가 하나, 존재 여부를 숨김 → [ADR-006](decisions/ADR-006-ids-and-not-found.md) |
 | 코드 구조 | `cloze/core`는 계산만 하고 바깥(DB·네트워크·큐)을 모른다(3.4) | CLI로 DB 없이 파이프라인 검증, 담당별 병렬 작업 |
 | 재사용 | 같은 사용자 안에서만 문서·추출·세트·페이지 결과를 재사용. 전역 캐시 없음(3.5) | 비용 절감. 사용자 간 공유는 프라이버시·저작권 위험 |
 | 정답 공개·다시 풀기 | 제출 횟수와 정답 공개에 제한 없음. 시도마다 정답을 본 뒤인지 기록해 처음 풀이와 복습을 나눠 본다. 다른 빈칸은 원할 때 다시 만들기로 | 복습도 학습이다. 기록을 남기면 제한 없이도 학습 경과를 볼 수 있다 |
-| 비용 상한 | 서비스 전체 하루 Gemini 호출 상한을 넘으면 작업을 등록하지 않고 거절 | 핵심 기능 개발에 집중. 상한 초과 시 품질을 낮춰 계속 처리하는 방식은 채택하지 않음 |
+| 비용 상한 | 서비스 전체 하루 Gemini 호출 상한을 넘으면 작업을 등록하지 않고 거절. 판정 함수([`core/usage_limits`](../cloze/core/usage_limits.py))만 있고 API 연결은 아직 없다 | 핵심 기능 개발에 집중. 상한 초과 시 품질을 낮춰 계속 처리하는 방식은 채택하지 않음 |
 | 실패 처리 | 검증 실패 → 오류 붙여 1회 재시도 → 규칙 기반 선택기로 폴백. LLM 영구 오류(키·설정)도 규칙 기반으로 폴백하고 즉시 경보 | Gemini 장애에도 서비스가 멈추지 않음 |
 | 업로드 검사 | API는 PDF 파서를 자기 프로세스에서 돌리지 않는다. 쪽수·암호화·JS 포함 여부는 제한 시간·메모리 상한을 건 하위 프로세스에서 읽는다 | 파서 격리를 지키면서 업로드 직후 바로 거절하고 하루 쪽수 한도를 셀 수 있다 |
 | 제작 방식 선택 | 업로드할 때 함께 고른다. 자동(기본)과 프리셋 4종(어휘 문맥, 개념 용어, 수치·날짜, 정의) | 작업 하나·상태 한 벌 구조 유지 → [ADR-004](decisions/ADR-004-preset-at-upload.md) |
@@ -167,6 +167,7 @@ flowchart TB
 | API | 하는 일 | 읽고 쓰는 곳 |
 |---|---|---|
 | `POST /auth/login`, `POST /auth/logout` | 아이디·비밀번호 확인 후 세션 쿠키 발급 / 삭제. 실패가 반복되면 잠시 막음 | Postgres(읽기) |
+| `GET /auth/signup`, `POST /auth/signup` | `CLOZE_SIGNUP_ENABLED=true`일 때만 등록. 가입 가능 여부 확인 / 계정 생성. 시도가 반복되면 잠시 막음 | Postgres(쓰기) |
 | `GET /images/{key}` | 서명·만료·소유자를 확인한 뒤 가린 이미지를 내보냄 | 파일 저장소(읽기) |
 | `POST /documents` | PDF와 제작 방식(`preset`, 기본 `auto`)을 받는다. 같은 요청 키면 기존 세트를 돌려줌. 업로드 검사(쪽수·암호화·JS는 제한 걸린 하위 프로세스에서)·한도 검사 → 원본 저장(같은 PDF면 기존 문서 재사용) → 첫 세트 `queued` 기록 → 작업 등록 | Storage(쓰기), Postgres(쓰기), Redis(작업 등록) |
 | `POST /documents/{id}/blank-sets` | 다른 방식이나 새 seed로 다시 만들기. 같은 요청 키(`Idempotency-Key`)면 기존 세트 ID를 돌려줌 | Postgres(쓰기), Redis(작업 등록) |
@@ -175,11 +176,11 @@ flowchart TB
 | `POST /blank-sets/{id}/attempts` | 전체 답안 일괄 제출 → 칸별 결과·점수 기록. 횟수 제한 없음, 정답을 본 뒤의 시도인지 함께 기록 | Postgres(읽기·쓰기) |
 | `GET /blank-sets/{id}/attempts` | 내 시도 목록(처음 풀이와 복습 구분) | Postgres(읽기) |
 | `POST /attempts/{id}/reveal` | 제출한 시도의 정답 공개. 공개 시각 기록 | Postgres(읽기·쓰기) |
-| `DELETE /documents/{id}` | 삭제 표시 후 응답. 실제 삭제는 정리 작업 | Postgres, Storage |
+| `DELETE /documents/{id}` | 삭제 표시 후 응답. 실제 삭제는 정리 작업(v1에는 없음, [#30](https://github.com/best-vibing/cloze/issues/30)) | Postgres, Storage |
 
 인증과 한도 검사는 모든 API 앞단의 공통 의존성으로 둔다.
 
-- **공개 경로:** 웹 페이지(정적 파일)와 `POST /auth/login`만. 나머지 API와 `/images`는 세션이 필요하고, 없으면 `unauthorized`.
+- **공개 경로:** 웹 페이지(정적 파일), 헬스 체크(`GET /health`), `POST /auth/login`, 활성화된 `/auth/signup`만. 나머지 API와 `/images`는 세션이 필요하고, 없으면 `unauthorized`.
 - **세션 확인:** 쿠키의 서명만 믿지 않는다. 요청마다 사용자가 존재하고 쿠키의 `session_version`이 `users`의 값과 같은지 확인한다. 계정을 지우거나 버전을 올리면 그 계정의 모든 세션이 바로 끊긴다.
 - **CSRF 방어:** 상태를 바꾸는 요청은 POST·DELETE만 쓰고, SameSite=Lax 쿠키에 더해 `Origin` 헤더가 자기 주소인지 확인한다.
 - **보안 헤더:** 모든 응답(웹 페이지·API·오류)에 CSP(`frame-ancestors 'none'` 포함)·`X-Frame-Options: DENY`·`X-Content-Type-Options: nosniff`·`Referrer-Policy: same-origin`을 붙여 클릭재킹과 MIME 추측을 막는다. 값은 [`cloze/api/app.py`](../cloze/api/app.py)의 `SECURITY_HEADERS`가 기준이다. FastAPI 기본 API 문서(`/docs`·`/redoc`·`/openapi.json`)는 열지 않는다. API 목록은 [API 문서](api.md)가 기준이다. 요청·응답 모양, 오류 형식과 코드 목록은 [데이터 계약](design/data-contract.md). 채점 규칙과 입력칸 표시는 [채점·입력칸 표시](design/grading-and-overlay.md).
@@ -204,7 +205,7 @@ flowchart TB
 |---|---|---|
 | PostgreSQL | users, documents, pages, blank_sets, blank_set_pages, blanks(정답은 서버 전용), attempts, llm_calls | 상태의 유일한 기준. 한도 집계도 여기서 조회 |
 | 파일 저장소 | 원본 PDF, 페이지 원본 이미지, 가린 이미지, 페이지별 토큰 JSON | 기본은 Compose 볼륨(로컬 디스크). 이미지는 API가 확인 후 내보내고, 원본 이미지는 내보내지 않음 |
-| Redis | Taskiq Stream(작업 전달), 결과 백엔드(보조) | AOF(`appendonly yes`)로 재시작 시 대기 작업 보존. 캐시·카운터 용도로는 쓰지 않음 |
+| Redis | Taskiq Stream(작업 전달), 하루 한도 플래그([`infra/quota_flags`](../cloze/infra/quota_flags.py)) | AOF(`appendonly yes`)로 재시작 시 대기 작업 보존. 캐시·카운터 용도로는 쓰지 않음 |
 
 ```
 users 1─N documents 1─N blank_sets 1─N blanks
@@ -226,20 +227,30 @@ cloze/
     errors     LLM 오류 종류(일시적·응답 불량·영구). infra가 이 종류로 바꿔 던진다
     extract/   렌더링, 토큰 추출                        pypdfium2, pdfplumber
     filter     후보 필터
+    noncontent 표지·마무리 슬라이드 제외(판정 규칙은 cover_rules, 줄 모양 계산은 line_shape)
+    question_region 문제·예시 슬라이드 제외
+    phrase     구(여러 토큰 칸) 모양 규칙
     analyze    자료 분석(자동 모드)
     select/    선택기: gemini(프롬프트·응답 해석), rule
     gate       형식 검증·품질 게이트·정답 생성
     redact     래스터 채우기                            Pillow
     grade      채점 판정(정규화·변형·숫자·근사 일치)
+    usage_limits 한도 판정(순수 함수)
+    quality_calibration 게이트 기준값 보정 계산
     pipeline   위 단계를 페이지 단위로 호출, 재시도·폴백 흐름
   infra/       바깥과 연결
     gemini     실제 API 호출, 타임아웃, 동시 호출 상한   google-genai
-    storage    로컬 디스크 / S3 호환, 서명 URL
+               (오류 분류는 gemini_errors, 응답 스키마 검증은 gemini_schema)
+    quota_flags 하루 한도 플래그(Redis)
+    storage    로컬 디스크(S3 호환은 미구현)
+    signed_url 이미지 서명 URL
+    pdf_probe  업로드 검사 하위 프로세스
+    passwords  비밀번호 해시
     db/        테이블(SQLAlchemy), 쿼리 함수, 마이그레이션(Alembic)
   config       환경 변수에서 한도·모델 이름·타임아웃을 읽음. 신뢰성 설계 5절의 값이 기본값
-  worker/      Taskiq 작업: DB·스토리지에서 읽고 → core.pipeline → 저장·상태 갱신 → ack
+  worker/      Taskiq 작업: DB·스토리지에서 읽고 → core.pipeline → 저장·상태 갱신 → ack. requeue는 멈춘 세트 수동 재등록
   api/         FastAPI 라우터, 요청·응답 스키마, 인증·한도 의존성, 웹 페이지(정적 파일)·이미지 제공
-  cli/         로드맵 0~3단계용: 파일 경로 → core.pipeline → 로컬 폴더에 JSON·이미지. 계정 관리(create-user, set-password, delete-user)
+  cli/         로드맵 0~3단계용: 파일 경로 → core.pipeline → 로컬 폴더에 JSON·이미지. 계정 관리(create-user, set-password. delete-user는 미구현), 라벨 시트(label_sheet), 보정 보고서(quality_calibration_report)
 frontend/
 tests/         직접 만든 작은 PDF만 커밋. 기준 PDF 세트는 CLOZE_SAMPLES_DIR 경로에서 읽고, 없으면 건너뜀
 ```
@@ -273,7 +284,7 @@ tests/         직접 만든 작은 PDF만 커밋. 기준 PDF 세트는 CLOZE_SA
 
 추출 코드를 고치면 `core`의 `extract_version`을 올려 L2 재사용을 끊는다. 프롬프트를 고치면 `prompt_version`을 올린다. `prompt_version`은 재사용 키가 아니라 어느 프롬프트로 만든 세트인지 남기는 기록이다.
 
-한도는 작업 등록 전에 `api`에서 검사하고(업로드 크기·쪽수, 사용자 하루 쪽수, 사용자 진행 중 세트 수, 서비스 전체 하루 Gemini 호출 수), 작업 안에서는 `infra/gemini`가 동시 호출 수를 제한한다. 서비스 전체 상한을 넘으면 `service_limit_exceeded`로 거절한다. Gemini 호출은 `llm_calls`에 한 건씩 기록하고 이 기록으로 센다. 한도 초기값은 [신뢰성 설계](design/reliability.md) 5절, Gemini 오류의 재시도 층은 같은 문서 1절.
+한도는 작업 등록 전에 `api`에서 검사하고(업로드 크기·쪽수, 사용자 하루 쪽수, 사용자 진행 중 세트 수, 서비스 전체 하루 Gemini 호출 수. 지금 API가 검사하는 것은 업로드 크기·쪽수뿐이고 나머지는 판정 함수 [`core/usage_limits`](../cloze/core/usage_limits.py)만 있다), 작업 안에서는 `infra/gemini`가 동시 호출 수를 제한한다. 서비스 전체 상한을 넘으면 `service_limit_exceeded`로 거절한다. Gemini 호출은 `llm_calls`에 한 건씩 기록하고 이 기록으로 센다. 한도 초기값은 [신뢰성 설계](design/reliability.md) 5절, Gemini 오류의 재시도 층은 같은 문서 1절.
 
 ---
 
@@ -327,7 +338,7 @@ pypdfium2로 렌더링하고 pdfplumber로 좌표·폰트를 얻는다([ADR-002]
 | `api` | FastAPI. 웹 페이지·API·이미지를 한 주소로 | 무상태. 같은 출처라 CORS 설정이 필요 없음 |
 | `migrate` | 한 번 실행하고 끝남: `alembic upgrade head` | `api`·`worker`는 이게 성공한 뒤에 시작. 마이그레이션은 추가만(새 테이블·nullable 컬럼·인덱스) |
 | `worker` | Taskiq 워커 | 메모리 제한, 파서 격리. 발표 때는 메모리가 허락하는 만큼 늘림 |
-| `scheduler` | Taskiq 스케줄러. 정리 작업 쪽지를 주기적으로 등록 | **항상 한 개만** 띄운다. 늘리면 정리 작업이 그 수만큼 등록된다 → [ADR-011](decisions/ADR-011-periodic-jobs-scheduler.md) |
+| `scheduler` | Taskiq 스케줄러. 정리 작업 쪽지를 주기적으로 등록 | v1에는 정리 작업이 없어 [`deploy/compose.yml`](../deploy/compose.yml)에 아직 없다([#30](https://github.com/best-vibing/cloze/issues/30)). 넣을 때는 **항상 한 개만** 띄운다. 늘리면 정리 작업이 그 수만큼 등록된다 → [ADR-011](decisions/ADR-011-periodic-jobs-scheduler.md) |
 | `redis` | Stream 브로커 | AOF 켬 |
 | `postgres` | DB | 시연 기기 데이터는 발표 후 지움. 백업·복구 절차는 클라우드로 옮길 때(9.1) |
 | 파일 | Compose 볼륨(로컬 디스크) | S3 호환은 어댑터로 교체(되면 좋음) |
@@ -368,7 +379,7 @@ pypdfium2로 렌더링하고 pdfplumber로 좌표·폰트를 얻는다([ADR-002]
 | 항목 | 왜 미뤘나 | 언제 정하나(조건) | 지금 정해진 것 |
 |---|---|---|---|
 | Google 로그인 | v1은 아이디·비밀번호로 충분 | 시연 경로가 끝난 뒤(되면 좋음) | 아이디·비밀번호, 세션 쿠키(ADR-007) |
-| 보관 기간·자동 삭제 | 2.1(자료 열람 범위)에 따라 달라짐 | 로드맵 6단계 | 삭제 표시 → 정리 작업이 실제 삭제 |
+| 보관 기간·자동 삭제 | 2.1(자료 열람 범위)에 따라 달라짐 | 로드맵 6단계 | 삭제 표시 → 정리 작업이 실제 삭제. 정리 작업은 v1에서 뺐다([#30](https://github.com/best-vibing/cloze/issues/30)) |
 | 관측성(로그·오류 추적·지표 수집 위치) | 서버 코드가 없음 | 로드맵 5단계(워커·저장소 착수) | 운영 지표 목록, `llm_calls` 기록, 폴백·영구 오류 경보 |
 | 클라우드 배포(VPS 이전) | 시연까지는 시연 기기로 충분 | 평가 기준이 클라우드 배포를 요구할 때 | 같은 Compose, 공개 주소는 Funnel 또는 Caddy(ADR-007) |
 | DB 백업·복구 절차 | 시연 기기 데이터는 발표 후 지움 | 클라우드로 옮길 때 | Alembic 마이그레이션은 결정됨(7장 `migrate`, DB가 처음 생기는 PR부터 적용) |

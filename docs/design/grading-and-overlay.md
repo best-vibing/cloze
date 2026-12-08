@@ -51,7 +51,7 @@
 | 필드 | 뜻 | 텍스트 PDF | 스캔본 |
 |---|---|---|---|
 | `style.font_size_ratio` | 글자 크기 ÷ 페이지 폭. 프론트는 `이 값 × 컨테이너 폭`으로 글자 크기를 정한다(창 크기가 바뀌어도 비율 유지) | 토큰의 `font_size` | bbox 높이 × 0.85 [가설] |
-| `style.font_color` | 원문 글자색 | 토큰의 `font_color` | 칸 안 어두운 픽셀의 중앙값 |
+| `style.font_color` | 입력 글자색. 원문 글자색이 아니라 배경색(`bg_color`)에 대비되는 색이다(밝은 배경이면 `#1a1a1a`, 어두우면 `#ffffff`, [`core/pipeline`](../../cloze/core/pipeline.py)의 `_contrasting_color`) | 배경색에서 계산 | 같음 |
 | `style.bg_color` | 칸 배경색. 가린 자리를 칠한 색과 같다 | 래스터 채우기 때 쓴 색 | 같음 |
 
 `bg_color`는 `core/redact`가 칸을 칠할 때 정한 색을 그대로 넘긴다. 입력칸 배경과 가린 자리가 같은 색이어야 경계가 보이지 않는다.
