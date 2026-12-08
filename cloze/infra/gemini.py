@@ -1,26 +1,21 @@
 """설정 기반 Gemini 비동기 호출과 응답 검증."""
 
 import asyncio
-import json
 import math
-import re
 import secrets
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import AsyncExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta
 from time import monotonic
-from typing import Any, Literal, NoReturn, Protocol, cast
+from typing import Any, Literal, Protocol, cast
 from zoneinfo import ZoneInfo
 
 import httpx
 from google import genai
 from google.genai import errors, types
-from jsonschema import exceptions, validators
+from jsonschema import validators
 from PIL.Image import Image
-from referencing import Registry, Resource
-from referencing.exceptions import Unresolvable
-from referencing.jsonschema import DRAFT202012
 
 from cloze.config import Settings
 from cloze.core.errors import (
@@ -29,13 +24,21 @@ from cloze.core.errors import (
     LLMQuotaExhausted,
     LLMTransientError,
 )
+from cloze.infra import gemini_schema
+from cloze.infra.gemini_errors import (
+    QuotaExhausted,
+    RateLimited,
+    classify_api_error,
+    raise_detached,
+    rate_limit_exhausted,
+)
+from cloze.infra.gemini_schema import JSONObject as JSONObject
+from cloze.infra.gemini_schema import validated_token_count
 
-type JSONObject = dict[str, Any]
 type AttemptOutcome = Literal["ok", "invalid", "transient", "permanent", "quota"]
 
 # 408·5xx·전송 오류의 최초 포함 시도 횟수. 429는 Settings의 gemini_rate_limit_* 값을 따른다.
 _TRANSIENT_ATTEMPTS = 3
-_RETRY_DELAY = re.compile(r"(\d{1,6}(?:\.\d{1,9})?)s")
 # Gemini 하루 한도는 태평양 시간 자정에 초기화된다(신뢰성 설계 1절의 Rate limits 출처).
 _QUOTA_RESET_ZONE = ZoneInfo("America/Los_Angeles")
 
@@ -210,7 +213,7 @@ class _SDKTransport:
     async def count_tokens(self, prompt: str) -> int:
         """생성과 같은 모델로 SDK의 비동기 토큰 계산을 요청한다."""
         response = await self._client.models.count_tokens(model=self._model, contents=prompt)
-        return _validated_token_count(getattr(response, "total_tokens", None))
+        return validated_token_count(getattr(response, "total_tokens", None))
 
     async def aclose(self) -> None:
         """SDK의 비동기 HTTP 연결을 해제한다."""
@@ -231,83 +234,6 @@ def _sdk_response(response: types.GenerateContentResponse) -> GeminiResponse:
     )
 
 
-class _RateLimited(LLMTransientError):
-    """분당 한도이거나 어느 한도인지 모르는 429. 재시도 판단에만 쓰고 밖으로 내보내지 않는다.
-
-    대기 시간과 한도 종류를 예외 속성으로 들고 다닌다. 재시도 루프는 이미 분류된 예외만
-    받으므로, 원본 APIError를 다시 읽지 않고 같은 자리에서 판단할 수 있다.
-    """
-
-    def __init__(self, retry_after_s: float | None, per_minute: bool) -> None:
-        super().__init__("Gemini request rate limit exceeded")
-        self.retry_after_s = retry_after_s
-        self.per_minute = per_minute
-
-
-class _QuotaExhausted(LLMQuotaExhausted):
-    """플래그 만료를 정하려고 한도 소진의 근거를 들고 다닌다. 밖에서는 LLMQuotaExhausted다.
-
-    confirmed_daily=True는 응답이 하루 한도(PerDay)라고 밝힌 429,
-    False는 어느 한도인지 모르는 429가 대기 상한까지 계속된 경우다.
-    """
-
-    def __init__(self, message: str, *, confirmed_daily: bool) -> None:
-        super().__init__(message)
-        self.confirmed_daily = confirmed_daily
-
-
-def _error_details(error: errors.APIError) -> list[dict[str, Any]]:
-    """SDK가 보관한 응답 JSON에서 google.rpc 상세 목록만 꺼낸다. 모양이 다르면 빈 목록."""
-    body = error.details.get("error") if isinstance(error.details, dict) else None
-    items = body.get("details") if isinstance(body, dict) else None
-    return [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
-
-
-def _detail_type(item: dict[str, Any]) -> str:
-    kind = item.get("@type")
-    return kind.rsplit("/", 1)[-1] if isinstance(kind, str) else ""
-
-
-def _retry_after(details: list[dict[str, Any]]) -> float | None:
-    """google.rpc.RetryInfo의 retryDelay("59s" 형식)를 초로 바꾼다. 없거나 이상하면 None."""
-    for item in details:
-        delay = item.get("retryDelay")
-        if _detail_type(item) == "google.rpc.RetryInfo" and isinstance(delay, str):
-            match = _RETRY_DELAY.fullmatch(delay)
-            if match:
-                return float(match.group(1))
-    return None
-
-
-def _quota_ids(details: list[dict[str, Any]]) -> list[str]:
-    """google.rpc.QuotaFailure의 quotaId 목록. 예: GenerateRequestsPerMinutePerProjectPerModel."""
-    ids: list[str] = []
-    for item in details:
-        violations = item.get("violations")
-        if _detail_type(item) == "google.rpc.QuotaFailure" and isinstance(violations, list):
-            ids += [v["quotaId"] for v in violations if isinstance(v, dict) and "quotaId" in v]
-    return [quota for quota in ids if isinstance(quota, str)]
-
-
-def _classify_rate_limit(error: errors.APIError) -> Exception:
-    """429를 하루 한도, 분당 한도, 구분할 수 없음으로 나눈다. 본문은 메시지에 넣지 않는다."""
-    details = _error_details(error)
-    quota_ids = _quota_ids(details)
-    if any("PerDay" in quota for quota in quota_ids):
-        return _QuotaExhausted("Gemini daily request quota exhausted", confirmed_daily=True)
-    per_minute = any("PerMinute" in quota for quota in quota_ids)
-    return _RateLimited(_retry_after(details), per_minute)
-
-
-def _classify_api_error(error: errors.APIError) -> Exception:
-    """외부 오류 본문을 노출하지 않고 상태 코드와 429의 한도 종류만 분류한다."""
-    if error.code == 429:
-        return _classify_rate_limit(error)
-    if error.code == 408 or 500 <= error.code < 600:
-        return LLMTransientError("Gemini service temporarily unavailable")
-    return LLMPermanentError("Gemini authentication, model or request configuration failed")
-
-
 def _attempt_outcome(error: Exception) -> AttemptOutcome:
     """이미 분류된 생성 오류를 기록용 결과로 변환한다."""
     if isinstance(error, LLMQuotaExhausted):
@@ -325,88 +251,19 @@ def _notify_attempt(callback: Callable[[LLMAttempt], None] | None, record: LLMAt
         callback(record)
 
 
-def _raise_detached(error: Exception) -> NoReturn:
-    """처리기 밖에서 원본 예외 체인·traceback을 분리해 공개 오류만 올린다."""
-    try:
-        raise error.with_traceback(None) from None
-    except (LLMInvalidResponse, LLMTransientError, LLMPermanentError):
-        # 호출자가 다른 예외를 처리 중이면 raise가 context를 다시 붙이므로 직후 제거한다.
-        error.__context__ = None
-        error.__cause__ = None
-        raise
-
-
 async def _close_once(transport: GeminiTransport) -> None:
     """한 번의 종료 실패를 안전한 공통 오류로 변환하며 자동 재시도하지 않는다."""
     try:
         await transport.aclose()
     except errors.APIError as error:
-        failure = _classify_api_error(error)
+        failure = classify_api_error(error)
     except (httpx.TransportError, TimeoutError):
         failure = LLMTransientError("Gemini transport close temporarily failed")
     except ValueError:
         failure = LLMPermanentError("Invalid Gemini transport close configuration")
     else:
         return
-    _raise_detached(failure)
-
-
-def _validated_token_count(total: object) -> int:
-    """누락값, bool, 음수 및 정수가 아닌 토큰 계산값을 거절한다."""
-    if type(total) is not int or total < 0:
-        raise LLMInvalidResponse("Gemini token count must be a non-negative integer")
-    return total
-
-
-def _validator(schema: JSONObject) -> validators.Draft202012Validator:
-    """로컬 스키마를 확인하고 외부 참조를 다운로드하지 않는 검증기를 만든다."""
-    try:
-        validators.Draft202012Validator.check_schema(schema)
-    except exceptions.SchemaError:
-        raise LLMPermanentError("Invalid response JSON Schema") from None
-    resource = Resource.from_contents(schema, default_specification=DRAFT202012)
-    registry: Registry[Any] = Registry().with_resource("", resource)
-    _check_references(resource, registry.resolver())
-    return validators.Draft202012Validator(schema, registry=registry)
-
-
-def _check_references(resource: Resource[Any], resolver: Any) -> None:
-    """스키마 위치의 참조를 전송 전에 검사하며 외부 자원을 가져오지 않는다."""
-    resolver = resolver.in_subresource(resource)
-    _check_resource_references(resource, resolver)
-    for child in resource.subresources():
-        _check_references(child, resolver)
-
-
-def _check_resource_references(resource: Resource[Any], resolver: Any) -> None:
-    """스키마 리소스의 정적 참조와 동적 참조를 사전에 검증한다."""
-    for keyword in ("$ref", "$dynamicRef"):
-        reference = resource.contents.get(keyword) if isinstance(resource.contents, dict) else None
-        if reference is not None:
-            try:
-                resolver.lookup(reference)
-            except Unresolvable:
-                raise LLMPermanentError("Unresolvable response schema reference") from None
-
-
-def _reject_constant(value: str) -> None:
-    """표준 JSON에 없는 NaN과 Infinity 상수를 거절한다."""
-    raise ValueError("Non-finite JSON number")
-
-
-def _parse_response(raw: str, validator: validators.Draft202012Validator) -> JSONObject:
-    """JSON 객체를 파싱하고 로컬 스키마로 검증한다."""
-    try:
-        result: object = json.loads(raw, parse_constant=_reject_constant)
-    except (ValueError, RecursionError):
-        raise LLMInvalidResponse("Gemini response is not valid JSON") from None
-    if not isinstance(result, dict):
-        raise LLMInvalidResponse("Gemini response must be a JSON object")
-    try:
-        validator.validate(result)
-    except (exceptions.ValidationError, Unresolvable):
-        raise LLMInvalidResponse("Gemini response does not match its JSON Schema") from None
-    return cast(JSONObject, result)
+    raise_detached(failure)
 
 
 async def _retry_delay(attempt: int) -> None:
@@ -435,7 +292,7 @@ class _RetryBudget:
 
     async def wait_or_raise(self, failure: LLMTransientError) -> None:
         """다시 시도할 수 있으면 기다리고, 아니면 공개 오류를 올린다. 대기는 세마포어 밖이다."""
-        if isinstance(failure, _RateLimited):
+        if isinstance(failure, RateLimited):
             await self._wait_rate_limit(failure)
             return
         self._transient += 1
@@ -445,7 +302,7 @@ class _RetryBudget:
             ) from None
         await _retry_delay(self._transient - 1)
 
-    async def _wait_rate_limit(self, failure: _RateLimited) -> None:
+    async def _wait_rate_limit(self, failure: RateLimited) -> None:
         settings = self._settings
         if failure.retry_after_s is not None:
             delay = failure.retry_after_s + _jitter()
@@ -458,16 +315,9 @@ class _RetryBudget:
             self._rate_limited >= settings.gemini_rate_limit_attempts
             or self._waited_s + delay > settings.gemini_rate_limit_max_wait_s
         ):
-            raise _rate_limit_exhausted(failure, self._rate_limited) from None
+            raise rate_limit_exhausted(failure, self._rate_limited) from None
         self._waited_s += delay
         await _rate_limit_delay(delay)
-
-
-def _rate_limit_exhausted(failure: _RateLimited, attempts: int) -> Exception:
-    """기다릴 수 있는 만큼 기다린 뒤의 429. 분당 한도라고 밝힌 것만 일시적 오류로 남긴다."""
-    if failure.per_minute:
-        return LLMTransientError(f"Gemini rate limit persisted after {attempts} attempts")
-    return _QuotaExhausted("Gemini request quota appears exhausted", confirmed_daily=False)
 
 
 def _check_input(prompt: str, image: Image | None) -> None:
@@ -550,7 +400,7 @@ class GeminiClient:
         try:
             return await operation(transport)
         except errors.APIError as error:
-            raise _classify_api_error(error) from None
+            raise classify_api_error(error) from None
         # google-genai가 aiohttp를 쓰는 환경에서는 해당 예외도 고려해야 한다.
         except (httpx.TransportError, TimeoutError):
             raise LLMTransientError("Gemini transport temporarily unavailable") from None
@@ -580,7 +430,7 @@ class GeminiClient:
             response = GeminiResponse(raw) if isinstance(raw, str) else raw
             if response.text is None:
                 raise LLMInvalidResponse("Gemini response text is invalid")
-            result = _parse_response(response.text or "", validator)
+            result = gemini_schema.parse_response(response.text or "", validator)
         except (LLMInvalidResponse, LLMTransientError, LLMPermanentError) as error:
             failure = error
             outcome = _attempt_outcome(error)
@@ -603,15 +453,15 @@ class GeminiClient:
         """일시적 오류만 재시도한다. 한도 소진으로 끝나면 플래그를 세운다.
 
         한도 소진 예외가 클라이언트 밖으로 나가는 길은 여기뿐이라 플래그도 여기서만 세운다.
-        분류 함수(_classify_rate_limit, _rate_limit_exhausted)는 예외를 만들기만 한다.
+        분류 함수(gemini_errors 모듈)는 예외를 만들기만 한다.
         """
         try:
             return await self._request_with_retry(operation, validator, on_attempt)
-        except _QuotaExhausted as error:
+        except QuotaExhausted as error:
             await self._set_quota_flag(error)
             raise
 
-    async def _set_quota_flag(self, error: _QuotaExhausted) -> None:
+    async def _set_quota_flag(self, error: QuotaExhausted) -> None:
         """하루 한도는 다음 태평양 시간 자정까지, 모르는 429는 설정의 짧은 시간만 막는다."""
         now = self._clock()
         if error.confirmed_daily:
@@ -627,7 +477,7 @@ class GeminiClient:
     async def _raise_if_quota_flag_set(self) -> None:
         """플래그가 살아 있으면 전송 없이 일반 LLMQuotaExhausted를 올린다.
 
-        _QuotaExhausted가 아니므로 _request가 플래그를 다시 세우지 않는다. 종료된 클라이언트는
+        QuotaExhausted가 아니므로 _request가 플래그를 다시 세우지 않는다. 종료된 클라이언트는
         플래그와 상관없이 다음 전송에서 closed 오류로 끝난다.
         """
         if not self._closed and await self._quota_flag_is_set():
@@ -693,7 +543,7 @@ class GeminiClient:
         """
         try:
             _check_input(prompt, image)
-            validator = _validator(schema)
+            validator = gemini_schema.validator(schema)
             await self._raise_if_quota_flag_set()
 
             async def operation(transport: GeminiTransport) -> GeminiResponse | str:
@@ -706,7 +556,7 @@ class GeminiClient:
             return await self._request(operation, validator, on_attempt)
         except (LLMInvalidResponse, LLMTransientError, LLMPermanentError) as error:
             failure = error
-        _raise_detached(failure)
+        raise_detached(failure)
 
     async def _count_request(self, prompt: str) -> int:
         """생성과 슬롯·전송 오류 정책을 공유하며 일시적 오류만 재시도한다."""
@@ -718,7 +568,7 @@ class GeminiClient:
                         total = await self._request_once(
                             lambda transport: self._count_once(transport, prompt)
                         )
-                        return _validated_token_count(total)
+                        return validated_token_count(total)
             except LLMTransientError as failure:
                 await budget.wait_or_raise(failure)
 
@@ -740,7 +590,7 @@ class GeminiClient:
             return await self._count_request(prompt)
         except (LLMInvalidResponse, LLMTransientError, LLMPermanentError) as error:
             failure = error
-        _raise_detached(failure)
+        raise_detached(failure)
 
     async def _close_transport(self) -> None:
         """종료 실패를 생성 오류와 분리하고 다시 종료할 수 있도록 연결을 남긴다."""
@@ -756,7 +606,7 @@ class GeminiClient:
         네트워크·SDK 종료 실패는 공통 오류로 전달하며 명시적으로 다시 종료할 수 있다.
         """
         if asyncio.current_task() in self._active_tasks:
-            _raise_detached(
+            raise_detached(
                 LLMPermanentError("Cannot close Gemini client inside its active request")
             )
         async with self._close_lock:
