@@ -125,7 +125,7 @@ permanent로 전달한다. 종료는 자동 재시도하거나 생성 기록을 
   ],
   "blanks": [
     {"token_ids": [12], "answer": "Mitochondria", "bbox": [0.115, 0.305, 0.295, 0.355],
-     "type": "term", "hint": "세포 소기관", "variants": [], "answer_group": null,
+     "type": "term", "hint": "세포 소기관", "variants": [], "near_variants": [], "answer_group": null,
      "style": {"font_size_ratio": 0.025, "font_color": "#1a1a1a", "bg_color": "#ffffff"}}
   ],
   "selection": {"source": "gemini", "attempts": 1, "quality": {"survival_ratio": 0.8}}
@@ -305,6 +305,6 @@ users 1─N documents 1─N blank_sets 1─N blanks
 | `pages` | (document_id, page_no, extract_version), width_pt·height_pt, source, image_key(원본 이미지), tokens_key(토큰 JSON) | 같은 추출 버전이면 세트끼리 재사용. 세트 조회는 세트의 `extract_version` 행에서 쪽 크기를 읽는다. 원본 이미지는 `/images`로 내보내지 않는다 |
 | `blank_sets` | id(= 작업 ID), document_id, requested_by, idempotency_key, request_hash, preset_requested, preset_applied, analysis, seed, model, prompt_version, extract_version, status, progress_done, progress_total, run_count, error_code, error_message, fallback_reason, created_at, updated_at, finished_at | 상태의 유일한 기준. `(requested_by, idempotency_key)` 고유. `prompt_version`·`extract_version`은 기록용. `progress_done`·`progress_total`이 API의 `progress {done, total}`이다. `status`는 위 표의 다섯 값만, `fallback_reason`은 `null`·`llm_quota`·`llm_unavailable`만 받는다(CHECK 제약, 2절). `run_count`는 실행 횟수, `updated_at`은 진행할 때마다 실제 시각(`clock_timestamp()`)으로 갱신 |
 | `blank_set_pages` | (set_id, page_no), image_key(가린 이미지, 고유), selection_source, quality | 가린 이미지는 세트마다 다르다. 이 행이 있으면 그 페이지는 처리가 끝난 것(재실행 시 건너뜀). 실패한 쪽은 행이 없다: 세트 조회의 `pages`는 이 행만 본다. 키 형식은 [`storage.redacted_key`](../../cloze/infra/storage.py) |
-| `blanks` | id(= `blank_id`), set_id, page_no, 순서, token_ids, bbox, type, hint, style, **answer(서버 전용)**, variants, answer_group | `token_ids`는 다시 만들기에서 "이미 쓴 단어"를 알려 주는 데 쓴다 |
+| `blanks` | id(= `blank_id`), set_id, page_no, 순서, token_ids, bbox, type, hint, style, **answer(서버 전용)**, variants, near_variants(페이지 글에 없는 변형, near로 채점), answer_group | `token_ids`는 다시 만들기에서 "이미 쓴 단어"를 알려 주는 데 쓴다 |
 | `attempts` | id, set_id, user_id, submitted_at, answers, results, score, after_reveal, revealed_at | `after_reveal`: 같은 세트에서 정답을 본 뒤의 시도인지. 처음 풀이와 복습을 나눠 꺼내기 위한 필드 |
 | `llm_calls` | id, set_id, page_no(분석이면 없음), kind(`analyze`/`select`), 시도 번호, model, 결과(`ok`/`invalid`/`transient`/`permanent`/`quota`), latency_ms, 입력·출력 토큰 수, created_at | 서비스 전체 비용 상한 집계, 운영 지표(지연·비용·실패율)의 원자료 |
