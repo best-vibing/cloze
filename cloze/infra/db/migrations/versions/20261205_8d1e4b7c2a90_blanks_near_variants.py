@@ -1,7 +1,7 @@
 """blanks.near_variants
 
 Revision ID: 8d1e4b7c2a90
-Revises: 3f8a6c1d2b7e
+Revises: 8d2f4b6a1c93
 Create Date: 2026-12-05 10:00:00.000000
 """
 
@@ -12,7 +12,7 @@ from alembic import op
 from sqlalchemy.dialects import postgresql
 
 revision: str = "8d1e4b7c2a90"
-down_revision: str | Sequence[str] | None = "3f8a6c1d2b7e"
+down_revision: str | Sequence[str] | None = "8d2f4b6a1c93"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
