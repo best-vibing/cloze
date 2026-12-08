@@ -15,7 +15,7 @@
 - pdfplumber 좌표는 **포인트 단위이고 `top`·`bottom`이 페이지 위쪽 기준**이다 [확인]. `y0`·`y1`은 페이지 아래쪽 기준이므로 쓰지 않고 `top`·`bottom`을 쓴다. 그러면 y축을 뒤집을 필요가 없다.
 - 저장 좌표는 페이지 기준 0~1, 좌상단 원점. 여기서 "페이지"는 화면에 보이는 영역(CropBox와 MediaBox의 교집합, 회전 반영)이다. pypdfium2가 이 영역만 그리므로 좌표도 같은 기준으로 맞추고, 이 영역 밖의 글자는 토큰으로 뽑지 않는다. 화면에서는 컨테이너 대비 퍼센트로 배치한다.
 - 글자마다 진행 방향(`matrix`: 0·90·180·270도)을 보고 방향별로 나눈 뒤, 방향마다 단어를 묶고 줄과 읽는 순서를 정한다. 회전된 페이지(/Rotate)와 한 페이지에 섞인 다른 방향 글이 모두 이 방식으로 처리된다. 옆으로 누운 글자는 pdfplumber의 `size`가 글자 폭이라 가로 길이를 글자 크기로 쓴다.
-- 폰트 크기·색은 pdfplumber의 글자 단위 정보(`fontname`, `size`, `non_stroking_color`)에서 가져온다 [확인]. 색 값의 형식(색 공간별 표현)은 pdfplumber `docs/colors.md`를 구현 시 참고.
+- 폰트 이름·크기는 pdfplumber의 글자 단위 정보(`fontname`, `size`)에서 가져온다 [확인]. 글자색(`non_stroking_color`)은 토큰에 담지 않는다([데이터 계약](data-contract.md) 1.2). 입력칸 글자색은 배경색에서 계산한다([채점·입력칸 표시](grading-and-overlay.md) 3.1).
 - **단어 나누기:** 글자 사이 간격이 글자 크기의 일정 비율(코드 상수 `X_TOLERANCE_RATIO`, [`core/extract`](../../cloze/core/extract/__init__.py))을 넘으면 다른 단어로 본다. 한국어 강의자료는 띄어쓰기를 공백 글자 없이 0.28~0.30em 간격으로만 저장하는 경우가 있어, pdfplumber 기본값(3pt 고정)으로는 10pt 글의 어절이 붙는다. 어절 안 글자 간격은 0이다. 세로 글(90·270도)은 pdfplumber가 x·y 허용치를 바꿔 쓰므로(글자 사이 간격을 y 허용치로 판정) 같은 비율을 `y_tolerance_ratio`로 준다. 비율을 바꾸면 `EXTRACT_VERSION`을 올린다.
 
 ## 3. 렌더링과 이미지 형식
