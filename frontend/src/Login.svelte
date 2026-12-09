@@ -120,7 +120,7 @@
       <button class="primary" type="submit" disabled={busy}>{busy ? "확인하는 중…" : "로그인"}</button>
       {#if canSignup}
         <button class="link" type="button" disabled={busy} onclick={openSignup}>
-          계정이 없어요 · 회원가입
+          회원가입
         </button>
       {:else}
         <p class="muted">계정은 팀에 요청해 주세요.</p>
